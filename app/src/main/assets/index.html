@@ -222,6 +222,11 @@
       cursor: pointer;
     }
 
+    input[type=range]:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
     input[type=number],
     select {
       background: #333;
@@ -338,7 +343,7 @@
 
           <label for="exposure">Exposure <span class='val-badge' id='exposureVal'>0</span></label>
           <input id="exposure" type='range' min='-10' max='10' step='1' value='0' data-control='exposure'
-            data-badge='exposureVal'>
+            data-badge='exposureVal' data-fmt='ev'>
 
           <label for="focusDistance">Focus <span class='val-badge' id='focusVal'>Auto</span></label>
           <input id="focusDistance" type='range' min='-0.05' max='1.0' step='0.05' value='-1'
@@ -372,7 +377,17 @@
             data-badge='contVal'>
 
           <label for="fps">Frame Rate (fps)</label>
-          <input id="fps" type='number' min='1' max='60' value='30' data-control='fps'>
+          <!-- Options are rebuilt per lens by renderFpsOptions(); these are the defaults before /info.json loads -->
+          <select id="fps" data-control='fps'>
+            <option value='1'>1</option>
+            <option value='5'>5</option>
+            <option value='10'>10</option>
+            <option value='15'>15</option>
+            <option value='20'>20</option>
+            <option value='24'>24</option>
+            <option value='30' selected>30</option>
+            <option value='60'>60</option>
+          </select>
 
           <div style="margin-top:12px;">
             <button id="resetDefaultsBtn" class="btn" style="width:100%;">Reset to defaults</button>
@@ -624,8 +639,17 @@
           }
           return v + (el.dataset.suffix || '');
         case 'focus': {
+          if (el.disabled) return 'Fixed';
           const n = parseFloat(v);
           return n < 0 ? 'Auto' : n.toFixed(2);
+        }
+        case 'ev': {
+          // The slider moves in camera index steps; show the real exposure in stops (EV).
+          const n = parseInt(v, 10);
+          const step = parseFloat(el.dataset.evStep);
+          if (!isFinite(n) || !isFinite(step) || step <= 0) return v;
+          const ev = Math.round(n * step * 100) / 100;
+          return (ev > 0 ? '+' : '') + ev + ' EV';
         }
         default:
           return v;
@@ -717,6 +741,34 @@
       });
 
       if (badge) badge.innerText = formatControlValue(el);
+    }
+
+    // Frame-rate presets offered in the dropdown, trimmed to what the selected lens can deliver.
+    // The app drops frames to hit any rate up to the lens cap, so these are for convenience only.
+    const FPS_PRESETS = [1, 5, 10, 15, 20, 24, 30, 60];
+
+    // Rebuild the frame-rate dropdown and select `selected` (or keep the current choice).
+    // The lens cap is always offered, and so is a saved value that isn't a preset (e.g. 12
+    // typed into the old text box), so an existing setting never silently changes.
+    function renderFpsOptions(selected) {
+      const el = getElById('fps');
+      if (!el) return;
+      const cap = parseInt(el.dataset.cap, 10) || 60;
+      let want = parseInt(selected ?? el.value, 10);
+      if (!isFinite(want) || want < 1) want = Math.min(30, cap);
+      // Show the rate the lens can really deliver; the camera caps it there anyway
+      want = Math.min(want, cap);
+      const values = new Set(FPS_PRESETS.filter(v => v <= cap));
+      values.add(cap);
+      values.add(want);
+      el.innerHTML = '';
+      [...values].sort((a, b) => a - b).forEach(v => {
+        const opt = document.createElement('option');
+        opt.value = String(v);
+        opt.textContent = String(v);
+        el.appendChild(opt);
+      });
+      el.value = String(want);
     }
 
     document.querySelectorAll('[data-control]').forEach(bindControl);
@@ -1213,6 +1265,48 @@
       } catch (_) { }
     }
 
+    // Fit zoom, exposure, focus and frame-rate controls to what the selected lens supports.
+    // Limits come from the camera's entry in /info.json; missing fields keep the defaults.
+    function updateLensLimits() {
+      updateZoomMax();
+      const cam = selectedCameraInfo();
+      const refreshBadge = (el) => {
+        const b = el.dataset.badge ? getElById(el.dataset.badge) : null;
+        if (b) b.textContent = formatControlValue(el);
+      };
+      try {
+        const expEl = getElById('exposure');
+        if (expEl) {
+          const lo = parseInt(cam?.exposure?.min, 10);
+          const hi = parseInt(cam?.exposure?.max, 10);
+          const step = parseFloat(cam?.exposure?.step);
+          const known = isFinite(lo) && isFinite(hi);
+          expEl.min = known ? String(lo) : '-10';
+          expEl.max = known ? String(hi) : '10';
+          if (isFinite(step) && step > 0) expEl.dataset.evStep = String(step);
+          else delete expEl.dataset.evStep;
+          // A lens reporting a 0..0 range has no exposure compensation at all
+          expEl.disabled = known && lo >= hi;
+          refreshBadge(expEl);
+        }
+      } catch (_) { }
+      try {
+        const focusEl = getElById('focusDistance');
+        if (focusEl) {
+          focusEl.disabled = cam?.focus?.adjustable === false;
+          refreshBadge(focusEl);
+        }
+      } catch (_) { }
+      try {
+        const fpsEl = getElById('fps');
+        if (fpsEl) {
+          const maxFps = parseInt(cam?.maxFps, 10);
+          fpsEl.dataset.cap = (isFinite(maxFps) && maxFps > 0) ? String(Math.min(maxFps, 60)) : '60';
+          renderFpsOptions();
+        }
+      } catch (_) { }
+    }
+
     function renderCameraControls() {
       const select = getElById('cameraSelect');
       if (!select) return;
@@ -1221,7 +1315,7 @@
       appendCameraGroup(select, 'front', 'Front');
       updateCameraSelectValue();
       populateResolutions();
-      updateZoomMax();
+      updateLensLimits();
     }
 
     // Resolution dropdown is built from the sizes the camera reports, plus "Auto".
@@ -1282,7 +1376,7 @@
       currentCamera = camera;
       updateCameraSelectValue();
       populateResolutions();
-      updateZoomMax();
+      updateLensLimits();
 
       // Front-facing cameras are slower on H.264 for most Android devices,
       // so automatically switch to MJPEG when selecting a front camera.
@@ -1410,7 +1504,7 @@
       const exposureVal = getElById('exposureVal');
       if (exposure && settings.exposure != null) {
         exposure.value = settings.exposure;
-        if (exposureVal) exposureVal.textContent = settings.exposure;
+        if (exposureVal) exposureVal.textContent = formatControlValue(exposure);
       }
       const contrast = getElById('contrast');
       const contVal = getElById('contVal');
@@ -1423,10 +1517,8 @@
         mirrorEl.checked = settings.mirror === 'true';
       }
 
-      const fps = getElById('fps');
-      if (fps && settings.fps) {
-        fps.value = settings.fps;
-      }
+      // Rebuilt rather than assigned: a select drops any value that isn't one of its options
+      if (settings.fps) renderFpsOptions(settings.fps);
       // Motion detection is only meaningful with ONVIF (event reporting), so keep its
       // controls hidden unless the server reports ONVIF as enabled.
       if (settings.onvifEnabled !== undefined) {
@@ -1453,7 +1545,8 @@
       const toCamel = (s) => s.replace(/_([a-z])/g, (m, c) => c.toUpperCase());
       document.querySelectorAll('[data-control]').forEach(el => {
         const param = el.dataset.control;
-        if (!param) return;
+        // fps is handled by renderFpsOptions() above
+        if (!param || param === 'fps') return;
         const key = toCamel(param);
         const serverVal = settings[key];
         // If server provided a value, set it in the control (but don't send back).
@@ -1539,8 +1632,8 @@
                 }
                 applyStreamSettings(cam.lensSettings);
               }
-              // Ensure zoom max and clamps reflect newly applied lens settings
-              try { updateZoomMax(); } catch (_) { }
+              // Ensure lens limits reflect newly applied lens settings
+              try { updateLensLimits(); } catch (_) { }
             } catch (_) { }
           }
           updateStatusOverlay(data);

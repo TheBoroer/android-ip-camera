@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -17,6 +18,7 @@ import android.graphics.Matrix
 import android.hardware.Camera
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.view.Surface
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -82,6 +84,12 @@ class StreamingService : LifecycleService() {
     @Volatile private var cameraXGlPipe: CameraGlPipe? = null   // CameraX H.264 GL pipe
     @Volatile private var backend: CaptureBackend? = null   // CameraXCapture (default) or Camera1Capture (legacy)
     @Volatile private var captureRunning = false
+    // What the running camera was configured for. A viewer joining or leaving, or the phone
+    // preview coming and going, restarts the camera only when this no longer covers the demand
+    // (see runningConfigServesDemand): a restart freezes every viewer for ~3 s.
+    @Volatile private var runningNeedsFrames = false
+    @Volatile private var runningWithEncoderSurface = false
+    @Volatile private var runningPreviewProvider: Preview.SurfaceProvider? = null
     /**
      * True while the camera is open *only* to keep the torch lit. The camera is otherwise opened on
      * demand, so without this the torch would die the moment the last viewer left — and a blanket
@@ -289,6 +297,9 @@ class StreamingService : LifecycleService() {
         if (localRecorder?.isRecording == true) return
         val shouldRun = encoders.any { it.hasClients() } || currentSurfaceProvider != null || motionEnabled()
         if (shouldRun) {
+            // MainActivity calls this on every viewer change; leave a camera alone that already
+            // shows what the screen wants, or the viewers freeze for nothing.
+            if (runningConfigServesDemand()) return
             debouncedStartCamera()
         } else {
             launchMain {
@@ -299,6 +310,58 @@ class StreamingService : LifecycleService() {
     }
     fun isCameraRunning() = captureRunning
     fun hasActiveClients() = encoders.any { it.hasClients() } || localRecorder?.isRecording == true || motionEnabled()
+
+    /**
+     * True while H.264 viewers or a recording need the camera's encoder output. On top of frame
+     * analysis and still capture, the screen preview would then be a 4th camera stream, which most
+     * HALs can't run, so MainActivity swaps it for the "Streaming active" message. MJPEG-only
+     * streaming and motion detection stay within 3 streams and keep the preview on screen.
+     */
+    fun screenPreviewSuppressed(): Boolean =
+        h264StreamingEncoder?.hasClients() == true || recordingNeeded || localRecorder?.isRecording == true ||
+            // The pipe outlives the last H.264 viewer while others still watch (no restart to
+            // shed it), and it keeps feeding the screen until the camera is next restarted.
+            (captureRunning && runningWithEncoderSurface && hasActiveClients())
+
+    private class ScreenOutput(val surface: Surface, val width: Int, val height: Int, val displayRotation: Int)
+    @Volatile private var screenOutput: ScreenOutput? = null
+
+    /**
+     * Shows the camera on the phone screen through the H.264 GL pipe, for when
+     * [screenPreviewSuppressed] keeps CameraX's own preview off. The pipe already holds every
+     * frame on the GPU for the encoder, so the screen costs one more draw, not another camera
+     * stream. The surface is kept and re-attached to each new pipe after camera restarts.
+     * [displayRotation] is the screen's rotation in degrees. Null detaches it and returns once the
+     * pipe has stopped drawing, so the caller can let the surface be destroyed. Main thread only.
+     */
+    fun setScreenOutput(surface: Surface?, width: Int = 0, height: Int = 0, displayRotation: Int = 0) {
+        screenOutput = surface?.let { ScreenOutput(it, width, height, displayRotation) }
+        (cameraXGlPipe ?: glPipe)?.let { attachScreenOutput(it) }
+    }
+
+    private fun attachScreenOutput(pipe: CameraGlPipe) {
+        val out = screenOutput
+        if (out == null) {
+            pipe.setScreenOutput(null)
+            return
+        }
+        // Same orientation CameraX gives its preview: turn the sensor's picture upright for the
+        // screen's current rotation, and mirror the front camera like a selfie view. The
+        // stream's own rotate/mirror controls are for viewers and don't apply here.
+        val sensor = try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = selectedCameraId ?: firstCameraIdForFacing(frontFacing)
+            id?.let { parseCameraToken(it) }?.let { token ->
+                cm.getCameraCharacteristics(token.physicalId ?: token.logicalId)
+                    .get(CameraCharacteristics.SENSOR_ORIENTATION)
+            }
+        } catch (_: Exception) { null } ?: 90
+        val rotation = if (frontFacing) (sensor + out.displayRotation) % 360
+            else (sensor - out.displayRotation + 360) % 360
+        if (!pipe.setScreenOutput(out.surface, out.width, out.height, rotation, frontFacing)) {
+            Log.w(TAG, "Could not draw the camera onto the screen surface")
+        }
+    }
     fun switchCamera() {
         selectCamera(!frontFacing, null)
         PreferenceManager.getDefaultSharedPreferences(this).edit()
@@ -516,12 +579,58 @@ class StreamingService : LifecycleService() {
                 updateSubStream()
                 return@launchMain
             }
-            if (captureRunning) {
+            if (runningConfigServesDemand()) {
+                Log.i(TAG, "Viewer joined the running stream (no camera restart)")
+                joinRunningStream()
+            } else if (captureRunning) {
                 debouncedStartCamera()
             } else {
                 startCameraIfNeeded()
             }
         }
+    }
+
+    /** The H.264 surface encoder is wanted: an H.264 / RTSP viewer or a recording needs it. */
+    private fun wantsEncoderSurface(): Boolean {
+        val h264 = h264StreamingEncoder ?: return false
+        return (h264.hasClients() || recordingNeeded || localRecorder?.isRecording == true) && supportsSurfaceEncoder()
+    }
+
+    /**
+     * Whether the running camera already serves every current consumer, so nothing needs a
+     * restart. Frames flow to all encoders from one session (each encoder only skips frames while
+     * it has no viewers), so extra viewers just tap it. A restart is needed only to start
+     * delivering frames, to bind the H.264 encoder surface, or to bind a different on-phone
+     * preview. A running superset is fine: it is shed once the last viewer leaves.
+     */
+    private fun runningConfigServesDemand(): Boolean {
+        if (!captureRunning || backend == null) return false
+        val needsFrames = snapshotInProgress || recordingNeeded || encoders.any { it.hasClients() } ||
+            localRecorder?.isRecording == true || motionEnabled()
+        if (needsFrames && !runningNeedsFrames) return false
+        if (wantsEncoderSurface() && !runningWithEncoderSurface) return false
+        // CameraX binds the phone preview itself only without the encoder surface; with the
+        // pipe running, MainActivity shows the pipe and passes no provider.
+        // Camera1 never feeds the viewfinder, so a screen asking for it needs CameraX back.
+        if (runningPreviewProvider !== currentSurfaceProvider) return false
+        return true
+    }
+
+    /**
+     * Whether the main H.264 encoder's output has a consumer right now: a main-stream viewer or
+     * a recording. The GL pipes poll this per frame (see [CameraGlPipe.encoderFeed]); the sub
+     * stream is a separate output and doesn't count.
+     */
+    private fun encoderFeedWanted(): Boolean =
+        streamingServerHelper?.getH264Clients()?.isNotEmpty() == true ||
+            rtspServer?.hasMainVideoClients() == true ||
+            recordingNeeded || localRecorder?.isRecording == true
+
+    /** A viewer joined a camera that already serves it: hook up what is per-viewer. */
+    private fun joinRunningStream() {
+        updateSubStream()
+        // A new H.264 viewer can only start decoding at a keyframe; don't make it wait for the next.
+        h264StreamingEncoder?.h264HardwareEncoder?.requestKeyFrame()
     }
 
     private fun handleClientDisconnected() {
@@ -549,11 +658,16 @@ class StreamingService : LifecycleService() {
                         if (encoders.any { it.hasClients() } || currentSurfaceProvider != null || motionEnabled()) return@launch
                         startCamera(force = true)
                     }
-                } else {
+                } else if (!runningConfigServesDemand()) {
                     debouncedStartCamera()
                 }
             } else if (captureRunning) {
-                debouncedStartCamera()
+                // Viewers or motion detection remain, and the running camera is a superset of
+                // what they need: shrinking it would freeze them through a restart. An unwatched
+                // H.264 encoder just stops being fed (encoderFeedWanted); only the RTSP sub
+                // stream is per-viewer.
+                Log.i(TAG, "Viewer left; camera stays up for the remaining consumers (no camera restart)")
+                updateSubStream()
             }
         }
     }
@@ -566,6 +680,24 @@ class StreamingService : LifecycleService() {
         ContextCompat.checkSelfPermission(baseContext, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun camId(): String = selectedCameraId ?: if (frontFacing) "front" else "back"
+
+    // "CameraX bound but never delivered frames" is remembered per camera, not per device: a lens
+    // CameraX can't open (e.g. a hidden physical id) must not push every other lens onto the
+    // Camera1 backend, which has no manual focus/exposure path.
+    private fun camera2UnusableKey(): String = "camera2_unusable_${camId()}"
+
+    private fun isCamera2Unusable(prefs: SharedPreferences): Boolean =
+        prefs.getBoolean(camera2UnusableKey(), false)
+
+    private fun markCamera2Unusable(prefs: SharedPreferences) =
+        prefs.edit().putBoolean(camera2UnusableKey(), true).apply()
+
+    // Also drops the legacy device-wide "camera2_unusable" key from older builds.
+    private fun clearCamera2Unusable(prefs: SharedPreferences) {
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith("camera2_unusable") }.forEach { editor.remove(it) }
+        editor.apply()
+    }
 
     private data class CameraToken(val logicalId: String, val physicalId: String?)
 
@@ -613,16 +745,28 @@ class StreamingService : LifecycleService() {
             val physicalMatches = actualPhysicalId == null ||
                 hasPhysicalCameraIds ||
                 cm.cameraIdList.contains(actualPhysicalId)
-            physicalMatches && ch.get(CameraCharacteristics.LENS_FACING) == want
+            physicalMatches && ch.get(CameraCharacteristics.LENS_FACING) == want &&
+                canProduceImages(cm, ch, actualPhysicalId)
         }
     } catch (_: Throwable) {
         null
     }
 
+    /** Whether the lens that would actually be opened can stream (see [isBackwardCompatible]). */
+    private fun canProduceImages(cm: CameraManager, logical: CameraCharacteristics, physicalId: String?): Boolean {
+        val ch = physicalId?.let { id ->
+            try { cm.getCameraCharacteristics(id) } catch (_: Throwable) { null }
+        } ?: logical
+        return ch.isBackwardCompatible()
+    }
+
     private fun firstCameraIdForFacing(front: Boolean): String? = try {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val want = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want }
+        cm.cameraIdList.firstOrNull {
+            val ch = cm.getCameraCharacteristics(it)
+            ch.get(CameraCharacteristics.LENS_FACING) == want && ch.isBackwardCompatible()
+        }
     } catch (_: Exception) {
         null
     }
@@ -725,7 +869,7 @@ class StreamingService : LifecycleService() {
         return Size(minOf(w, caps.maxW), minOf(h, caps.maxH))
     }
 
-    private suspend fun startCameraIfNeeded() { if (!captureRunning) startCamera() }
+    private suspend fun startCameraIfNeeded() { if (!captureRunning) startCamera(ifNeeded = true) }
 
     /**
      * Debounced camera restart. Coalesces rapid [startCamera] calls (e.g. when a settings
@@ -746,7 +890,13 @@ class StreamingService : LifecycleService() {
         }
     }
 
-    private suspend fun startCamera(force: Boolean = false) = cameraMutex.withLock {
+    /** [ifNeeded]: skip if, once the lock is ours, the camera already serves the demand. A viewer
+     *  that joins mid-restart waits here, and the restart it waited on usually covers it. */
+    private suspend fun startCamera(force: Boolean = false, ifNeeded: Boolean = false) = cameraMutex.withLock {
+        if (ifNeeded && runningConfigServesDemand()) {
+            joinRunningStream()
+            return@withLock
+        }
         Log.i(TAG, "startCamera() called. force=$force, selectedCameraId=$selectedCameraId, frontFacing=$frontFacing, currentSurfaceProvider=$currentSurfaceProvider, captureRunning=$captureRunning")
         if (!allPermissionsGranted()) {
             Log.w(TAG, "startCamera bypassed: permissions not granted")
@@ -779,7 +929,7 @@ class StreamingService : LifecycleService() {
                     prefs.edit().putString(PREF_CAMERA_ID, camId()).apply()
                 }
             }
-            val camxUnusable = prefs.getBoolean("camera2_unusable", false)
+            val camxUnusable = isCamera2Unusable(prefs)
             // The on-phone preview is only wired to CameraX, so the idle/preview-only state is
             // ALWAYS CameraX — its Preview use case renders even on devices whose Camera2 session
             // never configures ImageAnalysis/ImageCapture. The backend choice only matters when
@@ -790,7 +940,7 @@ class StreamingService : LifecycleService() {
             val useCamera1 = needsFrames && (chooseApi() == "camera1" || camxUnusable)
             if (useCamera1) {
                 if (camxUnusable) {
-                    Log.i(TAG, "Camera2 known unusable on this device and frames are needed — using Camera1 backend")
+                    Log.i(TAG, "Camera2 known unusable for camera ${camId()} and frames are needed, using Camera1 backend")
                 }
                 startCamera1Backend(want)
             } else {
@@ -801,10 +951,10 @@ class StreamingService : LifecycleService() {
                 if (needsFrames && !waitForCameraXFrame()) {
                     Log.w(TAG, "CameraX bound but no frames within ${CAMERAX_FRAME_GRACE_MS}ms — Camera2 session config failed on this device; falling back to Camera1")
                     stopCamera()
-                    // Remember the device is Camera2-broken (not the API preference) so the CameraX
+                    // Remember this camera is Camera2-broken (not the API preference) so the CameraX
                     // on-phone preview can come back once frames are no longer needed, while future
-                    // frame-needing starts go straight to Camera1 without another 8s wait.
-                    prefs.edit().putBoolean("camera2_unusable", true).apply()
+                    // frame-needing starts of this camera go straight to Camera1 without another 8s wait.
+                    markCamera2Unusable(prefs)
                     startCamera1Backend(want)
                 }
             }
@@ -814,6 +964,7 @@ class StreamingService : LifecycleService() {
             } catch (_: Exception) {}
 
             captureRunning = true
+            runningNeedsFrames = needsFrames   // after any Camera1 fallback, whose stopCamera() clears it
             encoders.forEach { it.start() }
             updateSubStream()
             // Still no viewers? The camera is open purely to keep the torch lit.
@@ -863,14 +1014,14 @@ class StreamingService : LifecycleService() {
         val cap = Camera1Capture(camera1IndexForSelectedOrFacing(frontFacing), want.width, want.height)
         val pipe = newPipe(Size(cap.chosenW, cap.chosenH))
         cap.start(pipe.surfaceTexture)
-        val mjpeg = mjpegStreamingEncoder?.takeIf { it.hasClients() }
-        val motion = motionMonitor?.takeIf { it.enabled }
-        if (mjpeg != null || motion != null) {
-            cap.setPreviewFrameCallback { nv21 ->
-                mjpeg?.processNv21Frame(nv21, cap.chosenW, cap.chosenH)
-                motion?.processNv21Frame(nv21, cap.chosenW, cap.chosenH)
-            }
+        // Checked per frame, like the CameraX analyzer, so an MJPEG viewer joining later is
+        // served by this session instead of needing a restart.
+        cap.setPreviewFrameCallback { nv21 ->
+            mjpegStreamingEncoder?.takeIf { it.hasClients() }?.processNv21Frame(nv21, cap.chosenW, cap.chosenH)
+            motionMonitor?.takeIf { it.enabled }?.processNv21Frame(nv21, cap.chosenW, cap.chosenH)
         }
+        runningWithEncoderSurface = true   // newPipe always binds the encoder
+        runningPreviewProvider = null      // the phone preview is CameraX-only
         backend = cap
         Log.i(TAG, "stream ${camId()} api=camera1 ${cap.chosenW}x${cap.chosenH}")
     }
@@ -880,7 +1031,7 @@ class StreamingService : LifecycleService() {
         val h264 = h264StreamingEncoder
         var h264SurfaceProvider: Preview.SurfaceProvider? = null
 
-        if (h264 != null && (h264.hasClients() || recordingNeeded || localRecorder?.isRecording == true) && supportsSurfaceEncoder()) {
+        if (h264 != null && wantsEncoderSurface()) {
             val prefs = PreferenceManager.getDefaultSharedPreferences(this)
             val fps = prefs.getString("stream_fps", "30")?.toIntOrNull() ?: 30
             val fpsCoerced = fps.coerceIn(1, 60)
@@ -912,10 +1063,12 @@ class StreamingService : LifecycleService() {
                 // Route CameraX frames through a GL pipe so mirror can be applied
                 // without restarting the camera (the pipe reads mirror on each frame).
                 val pipe = CameraGlPipe(enc.inputSurface!!, enc.width, enc.height, fpsCoerced, standardBuffer = true).also {
+                    it.encoderFeed = ::encoderFeedWanted
                     it.mirror = readMirrorPref()
                     it.rotation = quantizedRotation(readRotatePref())
                     it.start()
                     cameraXGlPipe = it
+                    attachScreenOutput(it)
                 }
 
                 h264SurfaceProvider = Preview.SurfaceProvider { request ->
@@ -941,7 +1094,11 @@ class StreamingService : LifecycleService() {
             h264.setEncoder(null)
         }
 
-        val showScreenPreview = !encoders.any { it.hasClients() } && currentSurfaceProvider != null
+        // The encoder surface takes the camera output the screen preview would need (see
+        // screenPreviewSuppressed), so the preview only rides along when it isn't bound.
+        val showScreenPreview = h264SurfaceProvider == null && currentSurfaceProvider != null
+        runningWithEncoderSurface = h264SurfaceProvider != null
+        runningPreviewProvider = if (showScreenPreview) currentSurfaceProvider else null
         backend = CameraXCapture(
             this, this, frontFacing, selectedCameraId, want,
             if (showScreenPreview) currentSurfaceProvider else null,
@@ -949,6 +1106,7 @@ class StreamingService : LifecycleService() {
             onEncoderSurfaceFallback = {
                 Log.i(TAG, "CameraX SurfaceProvider fallback triggered: switching H.264 to software YUV mode")
                 h264?.setEncoder(null)
+                runningWithEncoderSurface = false   // next H.264 viewer gets a fresh attempt
             }
         ) { img ->
             try {
@@ -994,6 +1152,9 @@ class StreamingService : LifecycleService() {
         encoders.forEach { it.stop() }
         motionMonitor?.reset()
         captureRunning = false
+        runningNeedsFrames = false
+        runningWithEncoderSurface = false
+        runningPreviewProvider = null
     }
 
     // ---------------- RTSP sub stream ----------------
@@ -1094,12 +1255,14 @@ class StreamingService : LifecycleService() {
         h264StreamingEncoder?.setEncoder(enc)
         streamingServerHelper?.resetH264Wait()
         return CameraGlPipe(enc.inputSurface!!, frame.width, frame.height, fpsCoerced).also {
+            it.encoderFeed = ::encoderFeedWanted
             it.mirror = readMirrorPref()
             it.rotation = quantizedRotation(readRotatePref())
             it.start()
             // Camera1 renders at [cameraSize]; the pipe turns that frame into [frame].
             it.setCameraBufferSize(cameraSize.width, cameraSize.height)
             glPipe = it
+            attachScreenOutput(it)
         }
     }
 
@@ -1281,8 +1444,14 @@ class StreamingService : LifecycleService() {
                     return jpeg ?: freshCached(key)
                 }
 
+                val sameCamera = targetFront == frontFacing && targetCameraId == selectedCameraId
+                // A viewer joining or leaving restarts the live camera, leaving [backend] null for a
+                // few seconds. Wait that out and shoot from the restarted session: a rebind here
+                // would restart the camera twice more (once to capture, once to restore) and cut
+                // every viewer's feed each time.
+                if (sameCamera) awaitCameraRestart(deadline)
                 val live = backend
-                if (live != null && targetFront == frontFacing && targetCameraId == selectedCameraId) {
+                if (live != null && sameCamera) {
                     // "stream": reuse the last streamed frame (no camera rebind); "max": full-res capture.
                     val prefs = PreferenceManager.getDefaultSharedPreferences(this)
                     val idForPref = targetCameraId ?: key
@@ -1298,20 +1467,27 @@ class StreamingService : LifecycleService() {
                     // session is broken — remember it and rebind via startCamera() so it falls back to
                     // Camera1 before capturing.
                     if (live is CameraXCapture && !live.hasProducedFrame) {
-                        if (prefs.getBoolean("camera2_unusable", false)) {
-                            // Known-broken device: go straight to Camera1, no grace wait.
+                        if (isCamera2Unusable(prefs)) {
+                            // Known-broken camera: go straight to Camera1, no grace wait.
                             return captureViaRebind()
                         }
                         var waited = 0L
-                        while (!live.hasProducedFrame && waited < CAMERAX_FRAME_GRACE_MS &&
-                            System.currentTimeMillis() < deadline) {
+                        while (!live.hasProducedFrame && backend === live &&
+                            waited < CAMERAX_FRAME_GRACE_MS && System.currentTimeMillis() < deadline) {
                             try { Thread.sleep(100) } catch (_: Exception) {}
                             waited += 100
                         }
-                        if (live.hasProducedFrame) {
-                            return captureFrom(live, key, deadline) ?: freshCached(key)
+                        var now = backend
+                        if (now == null) { awaitCameraRestart(deadline); now = backend }
+                        if (live.hasProducedFrame || (now != null && now !== live)) {
+                            // Framing, or a restart swapped in a newer session: captureFrom
+                            // always shoots from the current backend.
+                            return captureFrom(now ?: live, key, deadline) ?: freshCached(key)
                         }
-                        prefs.edit().putBoolean("camera2_unusable", true).apply()
+                        // Ran out of request time before the grace period did: that says nothing
+                        // about Camera2, so don't flag the camera or force a rebind.
+                        if (waited < CAMERAX_FRAME_GRACE_MS) return freshCached(key)
+                        markCamera2Unusable(prefs)
                         return captureViaRebind()
                     }
                     return captureFrom(live, key, deadline) ?: freshCached(key)
@@ -1320,6 +1496,18 @@ class StreamingService : LifecycleService() {
             } finally {
                 snapshotInProgress = false
             }
+        }
+    }
+
+    /**
+     * Blocks (bounded by [deadlineMs]) while a camera restart is pending or running and no backend
+     * is up yet. Returns at once when the camera is simply idle, so a snapshot with nothing
+     * streaming still goes on to open the camera itself.
+     */
+    private fun awaitCameraRestart(deadlineMs: Long) {
+        while (backend == null && (cameraMutex.isLocked || pendingStartJob?.isActive == true) &&
+            System.currentTimeMillis() < deadlineMs) {
+            try { Thread.sleep(100) } catch (_: Exception) { return }
         }
     }
 
@@ -1368,6 +1556,9 @@ class StreamingService : LifecycleService() {
                 val hasPhysicalCameraIds = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                     ch.physicalCameraIds.contains(actualPhysicalId)
                 if (actualPhysicalId != null && !hasPhysicalCameraIds) {
+                    null
+                } else if (!canProduceImages(cm, ch, actualPhysicalId)) {
+                    // Depth/mono helper sensor: hidden from the lens list, refuse it here too.
                     null
                 } else {
                     // On older devices, the physical camera is also a top-level camera ID;
@@ -1643,9 +1834,9 @@ class StreamingService : LifecycleService() {
             "api" -> {
                 if (value in listOf("auto", "camerax", "camera1")) {
                     prefs.edit().putString("capture_api", value).apply()
-                    // Explicitly choosing CameraX again re-tests the device (clears the remembered
-                    // "Camera2 session never configures" flag).
-                    if (value != "camera1") prefs.edit().putBoolean("camera2_unusable", false).apply()
+                    // Explicitly choosing CameraX again re-tests every camera (clears the remembered
+                    // per-camera "Camera2 session never configures" flags).
+                    if (value != "camera1") clearCamera2Unusable(prefs)
                     debouncedStartCamera()
                 }
             }

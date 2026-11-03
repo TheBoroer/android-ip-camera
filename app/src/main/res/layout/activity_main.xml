@@ -10,6 +10,14 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Live picture drawn by the H.264 GL pipe while the encoder holds the camera output
+         viewFinder would need (H.264/RTSP viewers or a recording). -->
+    <SurfaceView
+        android:id="@+id/pipeView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
     <TextView
         android:id="@+id/noClientMessage"
         android:layout_width="0dp"

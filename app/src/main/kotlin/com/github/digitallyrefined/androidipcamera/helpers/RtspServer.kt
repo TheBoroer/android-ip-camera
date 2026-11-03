@@ -197,6 +197,8 @@ internal class RtspServer(
     /** True while a client needs the [RtspStream.SUB] stream. */
     fun hasSubVideoClients(): Boolean = connections.any { it.demandsVideo && it.stream == RtspStream.SUB }
 
+    fun hasMainVideoClients(): Boolean = connections.any { it.demandsVideo && it.stream == RtspStream.MAIN }
+
     /**
      * Called from an encoder's output thread for every access unit of [stream] (Annex-B, SPS/PPS
      * on keyframes).

@@ -47,6 +47,17 @@ import java.util.concurrent.CopyOnWriteArrayList
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * True when this camera can produce ordinary images. Depth and mono helper sensors
+ * leave out BACKWARD_COMPATIBLE: CameraX won't open them and Camera2 sessions on them
+ * deliver no frames, so they are hidden from the lens list and can't be selected.
+ * Treats missing metadata as compatible so unusual HALs keep their cameras.
+ */
+fun CameraCharacteristics.isBackwardCompatible(): Boolean =
+    get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+        ?: true
+
 class StreamingServerHelper(
     private val context: Context,
     private val streamPort: Int = 4444,
@@ -1460,7 +1471,28 @@ class StreamingServerHelper(
 
     private data class InfoSize(val w: Int, val h: Int)
 
-    private data class InfoCamera(val id: String, val facing: String, val label: String, val sizes: List<InfoSize>, val hasFlash: Boolean, val sensorOrientation: Int, val minZoom: Float?, val maxZoom: Float?)
+    private data class InfoCamera(
+        val id: String,
+        val facing: String,
+        val label: String,
+        val sizes: List<InfoSize>,
+        val hasFlash: Boolean,
+        val sensorOrientation: Int,
+        val minZoom: Float?,
+        val maxZoom: Float?,
+        // Per-lens limits so the web UI only offers values this lens can honour (null = unknown).
+        val exposure: ExposureRange? = null,
+        val focusAdjustable: Boolean? = null,
+        val maxFps: Int? = null,
+    )
+
+    // Exposure compensation range in camera index units; one index step equals [step] EV.
+    private data class ExposureRange(val min: Int, val max: Int, val step: Float)
+
+    // Read a characteristic from the physical lens first, falling back to its logical camera.
+    private fun <T> lensCharacteristic(source: CameraInfoSource, key: CameraCharacteristics.Key<T>): T? =
+        (try { source.sizesCharacteristics.get(key) } catch (_: Exception) { null })
+            ?: try { source.characteristics.get(key) } catch (_: Exception) { null }
 
     private data class CameraInfoSource(
         val id: String,
@@ -1515,6 +1547,17 @@ class StreamingServerHelper(
                                 } catch (_: Exception) { try { put("max", JSONObject.NULL) } catch (_: Exception) {} }
                             })
                         } catch (_: Exception) {}
+                        camera.exposure?.let { ex ->
+                            put("exposure", JSONObject().apply {
+                                put("min", ex.min)
+                                put("max", ex.max)
+                                put("step", ex.step.toDouble())
+                            })
+                        }
+                        camera.focusAdjustable?.let { adjustable ->
+                            put("focus", JSONObject().apply { put("adjustable", adjustable) })
+                        }
+                        camera.maxFps?.let { put("maxFps", it) }
                         put("sizes", JSONArray().apply {
                             camera.sizes.forEach { size ->
                                 put(JSONObject().apply {
@@ -1760,7 +1803,10 @@ class StreamingServerHelper(
                     group.mapNotNull { focalLengthsOf(it)?.maxOrNull() }.maxOrNull()
                 }
 
-            sources.map { source ->
+            // A physical lens can belong to several logical groups (e.g. lens 0 under 5, 6 and 7)
+            // and every copy opens the same camera, so list each lens once, under its first group.
+            // Done after the group maps above: a lens's zoom range depends on its whole group.
+            sources.distinctBy { it.physicalId ?: it.logicalId }.map { source ->
                 val ch = source.sizesCharacteristics
                 val label = cameraLabel(source)
                 val set = LinkedHashSet<Pair<Int, Int>>()
@@ -1860,7 +1906,22 @@ class StreamingServerHelper(
 
                     Pair(roundedMin, roundedMax)
                 } catch (_: Exception) { Pair(null, null) }
-                InfoCamera(source.id, source.facing, label, sizes, hasFlash, sensorOrientation, minZoom, maxZoom)
+                val exposure = try {
+                    val range = lensCharacteristic(source, CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                    val step = lensCharacteristic(source, CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()
+                    if (range != null && step != null && step > 0f) ExposureRange(range.lower, range.upper, step) else null
+                } catch (_: Exception) { null }
+                // A minimum focus distance of 0 diopters means the lens is fixed-focus.
+                val focusAdjustable = lensCharacteristic(source, CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                    ?.let { it > 0f }
+                val maxFps = lensCharacteristic(source, CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.maxOfOrNull { it.upper }
+                InfoCamera(
+                    source.id, source.facing, label, sizes, hasFlash, sensorOrientation, minZoom, maxZoom,
+                    exposure = exposure,
+                    focusAdjustable = focusAdjustable,
+                    maxFps = maxFps,
+                )
             }
         } catch (_: Throwable) {
             emptyList()
@@ -1899,9 +1960,10 @@ class StreamingServerHelper(
                     } catch (_: Throwable) {
                         logical
                     }
+                    if (!physical.isBackwardCompatible()) return@forEach
                     sources.add(CameraInfoSource("$logicalId:$physicalId", logicalId, physicalId, facing, logical, physical, i))
                 }
-            } else {
+            } else if (logical.isBackwardCompatible()) {
                 sources.add(CameraInfoSource(logicalId, logicalId, null, facing, logical, logical, i))
             }
         }

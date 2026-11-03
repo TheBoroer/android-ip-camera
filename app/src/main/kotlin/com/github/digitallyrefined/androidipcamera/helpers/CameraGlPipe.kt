@@ -26,7 +26,7 @@ class CameraGlPipe(
     private val encoderSurface: Surface,
     val width: Int,
     val height: Int,
-    targetFps: Int,
+    private val targetFps: Int,
     /** When true, [setDefaultBufferSize] uses a standard camera-compatible size instead of
      *  [width]×[height]. This prevents aspect-ratio mismatches when CameraX selects a different
      *  output resolution than the pipe surface size. Should be `true` for CameraX, `false` for
@@ -44,17 +44,29 @@ class CameraGlPipe(
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var eglConfig: EGLConfig? = null
 
-    /** Optional second encoder the same frames are drawn into (the RTSP sub stream). */
-    private class SecondaryOutput(val surface: Surface, val width: Int, val height: Int, fps: Int) {
+    /** Fixed orientation for an on-screen output: clockwise [rotation], then [flipX] mirrors the
+     *  finished picture left-right (selfie view). */
+    private class ScreenOrientation(val rotation: Int, val flipX: Boolean)
+
+    /**
+     * Another surface the same frames are drawn into: the RTSP sub stream's encoder, or the phone
+     * screen. An encoder ([screen] null) follows the stream's rotate/mirror controls; the screen
+     * keeps its own [screen] orientation, like CameraX's preview would.
+     */
+    private class ExtraOutput(
+        val surface: Surface, val width: Int, val height: Int, fps: Int,
+        val screen: ScreenOrientation? = null,
+    ) {
         val limiter = FrameRateLimiter(fps)
         var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     }
-    private class SecondaryRequest(val output: SecondaryOutput?) {
+    private class OutputRequest(val slot: Int, val output: ExtraOutput?) {
         val done = CountDownLatch(1)
         @Volatile var attached = false
     }
-    private var secondary: SecondaryOutput? = null
-    private val secondaryRequest = java.util.concurrent.atomic.AtomicReference<SecondaryRequest?>()
+    /** Indexed by [SLOT_SUB] / [SLOT_SCREEN]; only touched on the GL thread. */
+    private val extras = arrayOfNulls<ExtraOutput>(SLOT_COUNT)
+    private val outputRequests = java.util.concurrent.ConcurrentLinkedQueue<OutputRequest>()
     private var texId = 0
     private var program = 0
     private var aPos = 0; private var aTex = 0; private var uST = 0; private var uMirror = 0
@@ -64,6 +76,14 @@ class CameraGlPipe(
     @Volatile var rotation: Int = 0
     @Volatile var frameWidth: Int = 0
     @Volatile var frameHeight: Int = 0
+    /**
+     * Asked once per frame whether anything consumes the encoder's output. While false, the
+     * encoder gets no frames and sits idle, but the camera and the extra outputs (sub stream,
+     * screen) keep running, so a viewer joining later needs no camera restart. Whoever turns the
+     * feed back on should request a keyframe, since decoders can only start at one.
+     */
+    @Volatile var encoderFeed: () -> Boolean = { true }
+    private var lastFeed = true   // GL thread only
     lateinit var surfaceTexture: SurfaceTexture
         private set
     lateinit var inputSurface: Surface
@@ -98,23 +118,34 @@ class CameraGlPipe(
             inputSurface = Surface(surfaceTexture)
             ready.countDown()
             while (running) {
-                applySecondaryRequest()
+                applyOutputRequests()
                 if (frameAvailable.compareAndSet(true, false)) {
                     surfaceTexture.updateTexImage()
                     val timestamp = surfaceTexture.timestamp.takeIf { it > 0L } ?: System.nanoTime()
-                    val sec = secondary
-                    val mainDue = frameRateLimiter.shouldEmit(timestamp)
-                    val secondaryDue = sec != null && sec.limiter.shouldEmit(timestamp)
-                    if (mainDue) {
-                        drawFrame(width, height)
+                    val feed = encoderFeed()
+                    if (feed != lastFeed) {
+                        Log.i(TAG, if (feed) "Encoder feed resumed" else "Encoder feed paused (no H.264 consumer)")
+                        lastFeed = feed
+                    }
+                    if (feed && frameRateLimiter.shouldEmit(timestamp)) {
+                        drawFrame(width, height, rotation, mirror, false)
                         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestamp)
                         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                     }
-                    if (sec != null && secondaryDue) {
-                        EGL14.eglMakeCurrent(eglDisplay, sec.eglSurface, sec.eglSurface, eglContext)
-                        drawFrame(sec.width, sec.height)
-                        EGLExt.eglPresentationTimeANDROID(eglDisplay, sec.eglSurface, timestamp)
-                        EGL14.eglSwapBuffers(eglDisplay, sec.eglSurface)
+                    for (out in extras) {
+                        if (out == null || !out.limiter.shouldEmit(timestamp)) continue
+                        EGL14.eglMakeCurrent(eglDisplay, out.eglSurface, out.eglSurface, eglContext)
+                        val screen = out.screen
+                        if (screen == null) {
+                            drawFrame(out.width, out.height, rotation, mirror, false)
+                            EGLExt.eglPresentationTimeANDROID(eglDisplay, out.eglSurface, timestamp)
+                        } else {
+                            // No presentation time for the screen: camera timestamps can run on a
+                            // different clock than the display's, and the compositor would hold
+                            // the frame until that "future" time.
+                            drawFrame(out.width, out.height, screen.rotation, false, screen.flipX)
+                        }
+                        EGL14.eglSwapBuffers(eglDisplay, out.eglSurface)
                         EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
                     }
                 } else {
@@ -125,8 +156,8 @@ class CameraGlPipe(
             Log.e(TAG, "GL loop: " + e.message)
             if (ready.count > 0) ready.countDown()
         } finally {
-            releaseSecondary()
-            secondaryRequest.getAndSet(null)?.done?.countDown()
+            for (slot in 0 until SLOT_COUNT) releaseExtra(slot)
+            while (true) outputRequests.poll()?.done?.countDown() ?: break
             releaseEgl()
         }
     }
@@ -137,44 +168,61 @@ class CameraGlPipe(
      * may release the surface. Returns whether a [surface] is now being drawn into; no-op (false)
      * once the pipe has stopped.
      */
-    fun setSecondaryOutput(surface: Surface?, w: Int = 0, h: Int = 0, fps: Int = 0): Boolean {
+    fun setSecondaryOutput(surface: Surface?, w: Int = 0, h: Int = 0, fps: Int = 0): Boolean =
+        requestOutput(SLOT_SUB, surface?.let { ExtraOutput(it, w, h, fps) })
+
+    /**
+     * Starts (or with null, stops) drawing every frame onto the phone screen's [surface] of
+     * [w]×[h], turned clockwise by [rotation] and, with [flipX], mirrored left-right. Ignores the
+     * stream's rotate/mirror controls. Blocks like [setSecondaryOutput], so after a stop the
+     * caller may let the surface be destroyed.
+     */
+    fun setScreenOutput(surface: Surface?, w: Int = 0, h: Int = 0, rotation: Int = 0, flipX: Boolean = false): Boolean =
+        requestOutput(SLOT_SCREEN, surface?.let { ExtraOutput(it, w, h, targetFps, ScreenOrientation(rotation, flipX)) })
+
+    private fun requestOutput(slot: Int, output: ExtraOutput?): Boolean {
         if (!running) return false
-        val request = SecondaryRequest(surface?.let { SecondaryOutput(it, w, h, fps) })
-        secondaryRequest.getAndSet(request)?.done?.countDown()
+        val request = OutputRequest(slot, output)
+        outputRequests.add(request)
         if (!request.done.await(1, java.util.concurrent.TimeUnit.SECONDS)) {
-            Log.w(TAG, "GL thread did not apply the secondary output change in time")
+            Log.w(TAG, "GL thread did not apply the output change (slot $slot) in time")
         }
         return request.attached
     }
 
-    private fun applySecondaryRequest() {
-        val request = secondaryRequest.getAndSet(null) ?: return
-        try {
-            releaseSecondary()
-            val output = request.output ?: return
-            output.eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, output.surface,
-                intArrayOf(EGL14.EGL_NONE), 0)
-            if (output.eglSurface == EGL14.EGL_NO_SURFACE) {
-                Log.e(TAG, "Could not create the secondary EGL surface")
-            } else {
-                secondary = output
-                request.attached = true
+    private fun applyOutputRequests() {
+        while (true) {
+            val request = outputRequests.poll() ?: return
+            try {
+                releaseExtra(request.slot)
+                val output = request.output ?: continue
+                output.eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, output.surface,
+                    intArrayOf(EGL14.EGL_NONE), 0)
+                if (output.eglSurface == EGL14.EGL_NO_SURFACE) {
+                    Log.e(TAG, "Could not create the EGL surface for output slot ${request.slot}")
+                } else {
+                    extras[request.slot] = output
+                    request.attached = true
+                }
+            } finally {
+                request.done.countDown()
             }
-        } finally {
-            request.done.countDown()
         }
     }
 
-    private fun releaseSecondary() {
-        val sec = secondary ?: return
-        secondary = null
-        if (sec.eglSurface != EGL14.EGL_NO_SURFACE) {
+    private fun releaseExtra(slot: Int) {
+        val out = extras[slot] ?: return
+        extras[slot] = null
+        if (out.eglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-            EGL14.eglDestroySurface(eglDisplay, sec.eglSurface)
+            EGL14.eglDestroySurface(eglDisplay, out.eglSurface)
         }
     }
 
-    private fun drawFrame(outW: Int, outH: Int) {
+    /** Draws the current camera frame into an [outW]×[outH] surface, turned clockwise by
+     *  [rotation]. [mirrorTex] is the stream's mirror control; [flipX] mirrors the finished
+     *  picture left-right (screen selfie view). */
+    private fun drawFrame(outW: Int, outH: Int, rotation: Int, mirrorTex: Boolean, flipX: Boolean) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
         GLES20.glViewport(0, 0, outW, outH)
@@ -203,10 +251,11 @@ class CameraGlPipe(
             GLES20.glViewport(vpX, vpY, vpW, vpH)
         }
 
-        // When rotation is a non-zero multiple of 90°, build a scratch buffer with the
-        // quad's positions rotated clockwise about the origin (texture coords untouched).
+        // When rotation is a non-zero multiple of 90° (or the picture is flipped), build a scratch
+        // buffer with the quad's positions rotated clockwise about the origin, then flipped
+        // left-right if asked (texture coords untouched).
         val buf: FloatBuffer
-        if (rot == 90 || rot == 180 || rot == 270) {
+        if (rot == 90 || rot == 180 || rot == 270 || flipX) {
             val src = FloatArray(16)
             quad.rewind()
             quad.get(src)
@@ -224,7 +273,7 @@ class CameraGlPipe(
                     270 -> -y to x
                     else -> x to y
                 }
-                q.put(nx); q.put(ny); q.put(u); q.put(v)
+                q.put(if (flipX) -nx else nx); q.put(ny); q.put(u); q.put(v)
             }
             q.position(0)
             buf = q
@@ -240,7 +289,7 @@ class CameraGlPipe(
         GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 16, buf)
         GLES20.glEnableVertexAttribArray(aTex)
         GLES20.glUniformMatrix4fv(uST, 1, false, stMatrix, 0)
-        GLES20.glUniform1f(uMirror, if (mirror) 1f else 0f)
+        GLES20.glUniform1f(uMirror, if (mirrorTex) 1f else 0f)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -343,6 +392,9 @@ class CameraGlPipe(
 
     companion object {
         private const val TAG = "CameraGlPipe"
+        private const val SLOT_SUB = 0
+        private const val SLOT_SCREEN = 1
+        private const val SLOT_COUNT = 2
 
         /** Standard GL vertical flip; SurfaceTexture always applies this regardless of camera. */
         private val GL_FLIP_ONLY = floatArrayOf(

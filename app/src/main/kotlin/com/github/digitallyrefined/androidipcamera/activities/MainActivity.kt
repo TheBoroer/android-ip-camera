@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -39,8 +41,26 @@ class MainActivity : AppCompatActivity() {
     private var isBound = false
     private var hasRequestedPermissions = false
     private var userHiddenPreview = false
+    // Between onResume and onPause. Lifecycle state isn't RESUMED yet inside onResume itself.
+    private var inForeground = false
     private lateinit var noClientMessage: TextView
     private lateinit var backGestureCallback: OnBackPressedCallback
+    // pipeView's surface size while it exists (null once destroyed).
+    private var pipeSurfaceSize: Pair<Int, Int>? = null
+
+    private val pipeSurfaceCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {}
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            pipeSurfaceSize = width to height
+            syncScreenOutput()
+        }
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            pipeSurfaceSize = null
+            // Blocks until the GL pipe has let go of the surface, which must happen before
+            // this callback returns.
+            if (isBound) streamingService?.setScreenOutput(null)
+        }
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, service: IBinder) {
@@ -50,15 +70,10 @@ class MainActivity : AppCompatActivity() {
 
             // Connect UI listeners
             streamingService?.onClientConnected = {
-                runOnUiThread {
-                    showNoClientMessage(false)
-                }
+                runOnUiThread { updatePreview() }
             }
             streamingService?.onClientDisconnected = {
-                runOnUiThread {
-                    val hasClients = streamingService?.hasActiveClients() == true
-                    showNoClientMessage(!hasClients)
-                }
+                runOnUiThread { updatePreview() }
             }
             streamingService?.onLog = { message ->
                 Log.i(TAG, "Service: $message")
@@ -67,19 +82,7 @@ class MainActivity : AppCompatActivity() {
             // Initialize Server
             streamingService?.startStreamingServer()
 
-            // Check current status
-            val hasClients = streamingService?.hasActiveClients() == true
-
-            // Set Preview if needed
-            if (!userHiddenPreview) {
-                if (hasClients) {
-                    streamingService?.setPreviewSurface(null)
-                } else {
-                    streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
-                }
-            }
-
-            showNoClientMessage(!hasClients)
+            updatePreview()
         }
 
         override fun onServiceDisconnected(arg0: ComponentName) {
@@ -94,14 +97,7 @@ class MainActivity : AppCompatActivity() {
                 if (allPermissionsGranted() && isBound) {
                     // Trigger camera restart in service by re-setting preview or calling explicit method
                     // For now, re-setting preview triggers restart in service if camera was running
-                    if (!userHiddenPreview) {
-                        val hasClients = streamingService?.hasActiveClients() == true
-                        if (hasClients) {
-                            streamingService?.setPreviewSurface(null)
-                        } else {
-                            streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
-                        }
-                    }
+                    updatePreview()
                 }
             }
         }
@@ -123,6 +119,7 @@ class MainActivity : AppCompatActivity() {
         viewBinding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(viewBinding.root)
         noClientMessage = findViewById(R.id.noClientMessage)
+        viewBinding.pipeView.holder.addCallback(pipeSurfaceCallback)
 
         backGestureCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
@@ -162,7 +159,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, cameraRestartReceiver, IntentFilter("com.github.digitallyrefined.androidipcamera.RESTART_CAMERA"), ContextCompat.RECEIVER_NOT_EXPORTED)
         ContextCompat.registerReceiver(this, closeAppReceiver, IntentFilter("com.github.digitallyrefined.androidipcamera.CLOSE_APP"), ContextCompat.RECEIVER_NOT_EXPORTED)
 
-        showNoClientMessage(true)
+        updatePreview()
         updateIpAddressText()
 
         findViewById<ImageButton>(R.id.settingsButton).setOnClickListener {
@@ -190,14 +187,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (isBound && !userHiddenPreview) {
-            val hasClients = streamingService?.hasActiveClients() == true
-            if (hasClients) {
-                streamingService?.setPreviewSurface(null)
-            } else {
-                streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
-            }
-        }
+        inForeground = true
+        if (isBound) updatePreview()
         // Refresh the IP address text in case the port was changed in settings
         updateIpAddressText()
         checkNotificationChannelEnabled()
@@ -236,6 +227,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        inForeground = false
         if (isBound) {
             streamingService?.setPreviewSurface(null)
         }
@@ -244,6 +236,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (isBound) {
+            // The service outlives this activity; don't leave it holding our screen surface.
+            streamingService?.setScreenOutput(null)
             unbindService(connection)
             isBound = false
         }
@@ -328,6 +322,7 @@ class MainActivity : AppCompatActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
             viewFinder.visibility = View.INVISIBLE
+            viewBinding.pipeView.visibility = View.GONE   // destroys its surface, detaching the pipe
             ipAddressText.visibility = View.GONE
             settingsButton.visibility = View.GONE
             noClientMessage.visibility = View.GONE
@@ -352,42 +347,58 @@ class MainActivity : AppCompatActivity() {
             hidePreviewButton.visibility = View.VISIBLE
             exitButton.visibility = View.VISIBLE
 
-            val hasClients = streamingService?.hasActiveClients() == true
-
-            viewFinder.visibility = if (hasClients) View.INVISIBLE else View.VISIBLE
-            noClientMessage.visibility = if (hasClients) View.VISIBLE else View.GONE
-            noClientMessage.text = if (hasClients) getString(R.string.streaming_active) else ""
-            rootView.setBackgroundColor(if (hasClients) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT)
-
             userHiddenPreview = false
             backGestureCallback.isEnabled = false
-
-            if (isBound) {
-                if (hasClients) {
-                    streamingService?.setPreviewSurface(null)
-                } else {
-                    streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
-                }
-            }
+            updatePreview()
         }
     }
 
-    private fun showNoClientMessage(show: Boolean) {
-        val rootView = viewBinding.root
-        if (show) {
-            noClientMessage.visibility = View.GONE
-            if (!userHiddenPreview) {
-                viewBinding.viewFinder.visibility = View.VISIBLE
-                rootView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            }
-            if (isBound) {
-                streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
-            }
+    /**
+     * Keep the live preview on screen, including while viewers are streaming. Normally that's
+     * CameraX's own preview (viewFinder). While the H.264 encoder holds the camera output that
+     * preview would need (see StreamingService.screenPreviewSuppressed), pipeView takes over and
+     * the service draws the encoder's frames onto it instead. The user's black-screen mode is left
+     * alone, and viewFinder is only attached while the activity is in the foreground (onPause
+     * detaches it; pipeView detaches itself when its surface is destroyed).
+     */
+    private fun updatePreview() {
+        if (userHiddenPreview) return
+        val suppressed = streamingService?.screenPreviewSuppressed() == true
+        noClientMessage.visibility = View.GONE
+        viewBinding.root.setBackgroundColor(
+            if (suppressed) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT)
+        viewBinding.viewFinder.visibility = if (suppressed) View.INVISIBLE else View.VISIBLE
+        viewBinding.pipeView.visibility = if (suppressed) View.VISIBLE else View.GONE
+        if (isBound && inForeground) {
+            streamingService?.setPreviewSurface(if (suppressed) null else viewBinding.viewFinder.surfaceProvider)
+        }
+        syncScreenOutput()
+    }
+
+    /** Hands pipeView's surface to the service while it's showing; otherwise detaches it. */
+    private fun syncScreenOutput() {
+        if (!isBound) return
+        val size = pipeSurfaceSize
+        val holder = viewBinding.pipeView.holder
+        if (viewBinding.pipeView.visibility == View.VISIBLE && size != null && holder.surface.isValid) {
+            streamingService?.setScreenOutput(holder.surface, size.first, size.second, displayRotationDegrees())
         } else {
-            noClientMessage.text = getString(R.string.streaming_active)
-            noClientMessage.visibility = if (!userHiddenPreview) View.VISIBLE else View.GONE
-            viewBinding.viewFinder.visibility = View.INVISIBLE
-            rootView.setBackgroundColor(android.graphics.Color.BLACK)
+            streamingService?.setScreenOutput(null)
+        }
+    }
+
+    private fun displayRotationDegrees(): Int {
+        val rotation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        return when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
         }
     }
 
