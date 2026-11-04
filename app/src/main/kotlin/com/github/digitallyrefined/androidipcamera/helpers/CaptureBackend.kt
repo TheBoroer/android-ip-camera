@@ -29,5 +29,15 @@ interface CaptureBackend {
      * continuous autofocus. Backends apply this on a best-effort basis.
      */
     fun setManualFocus(distance: Float)
+    /** Wall-clock time of this session's first live frame, or 0 if none has arrived yet. */
+    val firstFrameAtMs: Long get() = 0L
+    /**
+     * A private copy of the newest live frame the camera has already delivered, if it is no older
+     * than [maxAgeMs]. Lets a snapshot reuse the running stream instead of asking the HAL for a still.
+     */
+    fun latestFrame(maxAgeMs: Long): LiveFrame? = null
     fun stop()
 }
+
+/** One raw NV21 frame from the live stream, as delivered by the camera (no rotation or mirroring). */
+class LiveFrame(val nv21: ByteArray, val width: Int, val height: Int, val atMs: Long)

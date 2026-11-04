@@ -75,6 +75,9 @@ class MainActivity : AppCompatActivity() {
             streamingService?.onClientDisconnected = {
                 runOnUiThread { updatePreview() }
             }
+            streamingService?.onScreenModeChanged = {
+                runOnUiThread { updatePreview() }
+            }
             streamingService?.onLog = { message ->
                 Log.i(TAG, "Service: $message")
             }
@@ -354,12 +357,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Keep the live preview on screen, including while viewers are streaming. Normally that's
-     * CameraX's own preview (viewFinder). While the H.264 encoder holds the camera output that
-     * preview would need (see StreamingService.screenPreviewSuppressed), pipeView takes over and
-     * the service draws the encoder's frames onto it instead. The user's black-screen mode is left
-     * alone, and viewFinder is only attached while the activity is in the foreground (onPause
-     * detaches it; pipeView detaches itself when its surface is destroyed).
+     * Keep the live preview on screen, including while viewers are streaming. On lenses that can
+     * run the H.264 encoder the camera's encoder output is always bound, so CameraX can't also run
+     * its own preview (see StreamingService.screenPreviewSuppressed): pipeView shows and the
+     * service draws the encoder's frames onto it. Other lenses use CameraX's preview (viewFinder).
+     * The viewFinder provider is passed either way: it tells the service the screen wants the
+     * camera, and the service only binds it when there's no pipe. The user's black-screen mode is
+     * left alone, and the provider is only attached while the activity is in the foreground
+     * (onPause detaches it; pipeView detaches itself when its surface is destroyed).
      */
     private fun updatePreview() {
         if (userHiddenPreview) return
@@ -370,7 +375,7 @@ class MainActivity : AppCompatActivity() {
         viewBinding.viewFinder.visibility = if (suppressed) View.INVISIBLE else View.VISIBLE
         viewBinding.pipeView.visibility = if (suppressed) View.VISIBLE else View.GONE
         if (isBound && inForeground) {
-            streamingService?.setPreviewSurface(if (suppressed) null else viewBinding.viewFinder.surfaceProvider)
+            streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
         }
         syncScreenOutput()
     }

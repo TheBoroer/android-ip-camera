@@ -23,6 +23,13 @@ class Camera1Capture(private val cameraId: Int, targetW: Int, targetH: Int) : Ca
 
     private var previewBuffers: Array<ByteArray>? = null
     private var onPreviewFrame: ((ByteArray) -> Unit)? = null
+    // The newest delivered preview buffer is held back from the camera (the others keep cycling),
+    // so a snapshot can copy it without paying for a copy on every frame.
+    private val frameLock = Any()
+    private var heldFrame: ByteArray? = null
+    @Volatile private var heldFrameAtMs = 0L
+    @Volatile override var firstFrameAtMs = 0L
+        private set
     @Volatile private var torchEnabled = false
     @Volatile private var stopped = false
     /** This lens can only drive the flash if the HAL advertises FLASH_MODE_TORCH. */
@@ -70,15 +77,33 @@ class Camera1Capture(private val cameraId: Int, targetW: Int, targetH: Int) : Ca
         if (callback == null) {
             try { camera.setPreviewCallbackWithBuffer(null) } catch (_: Exception) {}
             previewBuffers = null
+            synchronized(frameLock) { heldFrame = null }
             return
         }
         val bufferSize = chosenW * chosenH * 3 / 2
         previewBuffers = Array(3) { ByteArray(bufferSize) }
         camera.setPreviewCallbackWithBuffer { data, cam ->
             onPreviewFrame?.invoke(data)
-            cam.addCallbackBuffer(data)
+            val now = System.currentTimeMillis()
+            if (firstFrameAtMs == 0L) firstFrameAtMs = now
+            // Hold this frame; hand the previously held one back to the camera.
+            val recycled = synchronized(frameLock) {
+                val prev = heldFrame
+                heldFrame = data
+                heldFrameAtMs = now
+                prev
+            }
+            if (recycled != null) cam.addCallbackBuffer(recycled)
         }
         previewBuffers?.forEach { camera.addCallbackBuffer(it) }
+    }
+
+    override fun latestFrame(maxAgeMs: Long): LiveFrame? {
+        synchronized(frameLock) {
+            val frame = heldFrame ?: return null
+            if (System.currentTimeMillis() - heldFrameAtMs > maxAgeMs) return null
+            return LiveFrame(frame.copyOf(), chosenW, chosenH, heldFrameAtMs)
+        }
     }
 
     /**

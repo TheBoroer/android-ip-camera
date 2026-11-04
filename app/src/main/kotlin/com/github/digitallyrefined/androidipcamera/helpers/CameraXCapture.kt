@@ -77,6 +77,8 @@ class CameraXCapture(
      *  a session that bound but never configured (no frames ever arrive) and fall back to Camera1. */
     @Volatile var hasProducedFrame = false
         private set
+    @Volatile override var firstFrameAtMs = 0L
+        private set
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var torchEnabled = false
     /** Whether the bound camera can drive the flash at all — auxiliary lenses (ultra-wide, depth)
@@ -150,6 +152,7 @@ class CameraXCapture(
                 analysisUseCase = aBuilder.build()
                     .also { a -> a.setAnalyzer(analysisExec) { img ->
                         width = img.width; height = img.height
+                        if (!hasProducedFrame) firstFrameAtMs = System.currentTimeMillis()
                         hasProducedFrame = true
                         try {
                             val crop = img.cropRect
@@ -351,24 +354,27 @@ class CameraXCapture(
         }
     }
 
+    override fun latestFrame(maxAgeMs: Long): LiveFrame? {
+        synchronized(nv21Lock) {
+            val cached = latestNv21 ?: return null
+            val atMs = latestNv21AtMs
+            if (System.currentTimeMillis() - atMs > maxAgeMs) return null
+            if (latestNv21W == 0 || latestNv21H == 0) return null
+            // Copy under the lock so the analyzer can't overwrite it mid-encode.
+            return LiveFrame(cached.copyOf(), latestNv21W, latestNv21H, atMs)
+        }
+    }
+
     /** JPEG encoded from the latest analysis frame (if still fresh), or null. Guarantees a snapshot
      *  whenever the camera is producing frames. */
     private fun frameFallbackJpeg(): ByteArray? {
-        val nv: ByteArray; val w: Int; val h: Int
-        synchronized(nv21Lock) {
-            val cached = latestNv21 ?: run { Log.w(TAG, "fallback: no cached frame"); return null }
-            val age = System.currentTimeMillis() - latestNv21AtMs
-            if (age > FRAME_FALLBACK_MAX_AGE_MS) {
-                Log.w(TAG, "fallback: cached frame stale (${age}ms)")
-                return null
-            }
-            nv = cached.copyOf()   // copy under the lock so the analyzer can't overwrite mid-encode
-            w = latestNv21W; h = latestNv21H
+        val frame = latestFrame(FRAME_FALLBACK_MAX_AGE_MS) ?: run {
+            Log.w(TAG, "fallback: no fresh cached frame")
+            return null
         }
-        if (w == 0 || h == 0) return null
         return try {
             val quality = DeviceMemoryHelper.mjpegJpegQuality(ctx)
-            convertNV21toJPEG(nv, w, h, quality)
+            convertNV21toJPEG(frame.nv21, frame.width, frame.height, quality)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "frame fallback OOM")
             try { System.gc() } catch (_: Exception) {}

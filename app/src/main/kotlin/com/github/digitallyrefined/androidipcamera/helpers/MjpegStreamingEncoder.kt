@@ -69,49 +69,57 @@ class MjpegStreamingEncoder(
             if (currentTime - lastFrameTime < delay) return
             lastFrameTime = currentTime
 
-            val camId = prefs.getString("camera_id", null)
-            // Rotation is controlled only by the per-camera rotate= setting; the camera's
-            // sensor orientation is intentionally ignored.
-            val rotation = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                when {
-                    prefs.contains("camera_rotate_$camId") -> prefs.getInt("camera_rotate_$camId", 0)
-                    prefs.contains("camera_rotate_$phys") -> prefs.getInt("camera_rotate_$phys", 0)
-                    else -> 0
-                }
-            } else 0
-            val totalRotation = ((rotation % 360) + 360) % 360
-            val scaleFactor = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "stream_scale_$camId", "stream_scale_$phys")?.toFloatOrNull() ?: 1.0f
-            } else 1.0f
-            val contrastValue = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "camera_contrast_$camId", "camera_contrast_$phys")?.toIntOrNull() ?: 0
-            } else 0
-            val mirror = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "mirror_$camId", "mirror_$phys")?.toBoolean() ?: false
-            } else false
-
             val nv21 = convertYUV420toNV21(image, nv21Buffer, nv21RowBuffer).also {
                 nv21Buffer = it
                 if (nv21RowBuffer == null || nv21RowBuffer!!.size < image.planes[0].rowStride) {
                     nv21RowBuffer = ByteArray(image.planes[0].rowStride)
                 }
             }
-            val quality = DeviceMemoryHelper.mjpegJpegQuality(context)
-            var jpegBytes = convertNV21toJPEG(nv21, image.width, image.height, quality)
-            val needsTransform = totalRotation != 0 || scaleFactor != 1.0f || contrastValue != 0 || mirror
-            if (needsTransform) {
-                jpegBytes = applyTransformations(jpegBytes, totalRotation, scaleFactor, contrastValue, quality, mirror)
-            }
-            broadcastJpeg(jpegBytes)
+            broadcastJpeg(renderJpeg(nv21, image.width, image.height))
         } catch (e: OutOfMemoryError) {
             handleOutOfMemory("processFrame")
         } catch (e: Exception) {
             Log.e(TAG, "processFrame: ${e.message}")
         }
+    }
+
+    /**
+     * Encodes one NV21 frame exactly as MJPEG viewers see it: the active camera's rotate, scale,
+     * contrast and mirror settings applied. Shared with "match stream" snapshots. Thread-safe.
+     */
+    fun renderJpeg(nv21: ByteArray, width: Int, height: Int): ByteArray {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        val camId = prefs.getString("camera_id", null)
+        // Rotation is controlled only by the per-camera rotate= setting; the camera's
+        // sensor orientation is intentionally ignored.
+        val rotation = if (camId != null) {
+            val phys = camId.substringAfter(':', camId)
+            when {
+                prefs.contains("camera_rotate_$camId") -> prefs.getInt("camera_rotate_$camId", 0)
+                prefs.contains("camera_rotate_$phys") -> prefs.getInt("camera_rotate_$phys", 0)
+                else -> 0
+            }
+        } else 0
+        val totalRotation = ((rotation % 360) + 360) % 360
+        val scaleFactor = if (camId != null) {
+            val phys = camId.substringAfter(':', camId)
+            prefStringWithFallback(prefs, "stream_scale_$camId", "stream_scale_$phys")?.toFloatOrNull() ?: 1.0f
+        } else 1.0f
+        val contrastValue = if (camId != null) {
+            val phys = camId.substringAfter(':', camId)
+            prefStringWithFallback(prefs, "camera_contrast_$camId", "camera_contrast_$phys")?.toIntOrNull() ?: 0
+        } else 0
+        val mirror = if (camId != null) {
+            val phys = camId.substringAfter(':', camId)
+            prefStringWithFallback(prefs, "mirror_$camId", "mirror_$phys")?.toBoolean() ?: false
+        } else false
+
+        val quality = DeviceMemoryHelper.mjpegJpegQuality(context)
+        val jpegBytes = convertNV21toJPEG(nv21, width, height, quality)
+        val needsTransform = totalRotation != 0 || scaleFactor != 1.0f || contrastValue != 0 || mirror
+        return if (needsTransform) {
+            applyTransformations(jpegBytes, totalRotation, scaleFactor, contrastValue, quality, mirror)
+        } else jpegBytes
     }
 
     /** Camera1 preview callback path (NV21 bytes, no ImageProxy). */
@@ -126,36 +134,7 @@ class MjpegStreamingEncoder(
             if (currentTime - lastFrameTime < delay) return
             lastFrameTime = currentTime
 
-            val camId = prefs.getString("camera_id", null)
-            val rotation = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                when {
-                    prefs.contains("camera_rotate_$camId") -> prefs.getInt("camera_rotate_$camId", 0)
-                    prefs.contains("camera_rotate_$phys") -> prefs.getInt("camera_rotate_$phys", 0)
-                    else -> 0
-                }
-            } else 0
-            val totalRotation = ((rotation % 360) + 360) % 360
-            val scaleFactor = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "stream_scale_$camId", "stream_scale_$phys")?.toFloatOrNull() ?: 1.0f
-            } else 1.0f
-            val contrastValue = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "camera_contrast_$camId", "camera_contrast_$phys")?.toIntOrNull() ?: 0
-            } else 0
-            val mirror = if (camId != null) {
-                val phys = camId.substringAfter(':', camId)
-                prefStringWithFallback(prefs, "mirror_$camId", "mirror_$phys")?.toBoolean() ?: false
-            } else false
-
-            val quality = DeviceMemoryHelper.mjpegJpegQuality(context)
-            var jpegBytes = convertNV21toJPEG(nv21, width, height, quality)
-            val needsTransform = totalRotation != 0 || scaleFactor != 1.0f || contrastValue != 0 || mirror
-            if (needsTransform) {
-                jpegBytes = applyTransformations(jpegBytes, totalRotation, scaleFactor, contrastValue, quality, mirror)
-            }
-            broadcastJpeg(jpegBytes)
+            broadcastJpeg(renderJpeg(nv21, width, height))
         } catch (e: OutOfMemoryError) {
             handleOutOfMemory("processNv21Frame")
         } catch (e: Exception) {

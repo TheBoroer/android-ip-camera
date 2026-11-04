@@ -91,6 +91,14 @@ class StreamingService : LifecycleService() {
     @Volatile private var runningWithEncoderSurface = false
     @Volatile private var runningPreviewProvider: Preview.SurfaceProvider? = null
     /**
+     * Lens and size ([encoderSurfaceKey]) whose session could not bind the encoder surface next to
+     * the other streams. It runs without one from then on; asking again would only fail again and
+     * restart the camera every time a viewer joins.
+     */
+    @Volatile private var encoderSurfaceFailedKey: String? = null
+    /** Last [screenPreviewSuppressed] value MainActivity was told about. */
+    @Volatile private var notifiedScreenSuppressed: Boolean? = null
+    /**
      * True while the camera is open *only* to keep the torch lit. The camera is otherwise opened on
      * demand, so without this the torch would die the moment the last viewer left — and a blanket
      * "don't release while the torch is on" guard would leak a camera session that nothing closes.
@@ -129,6 +137,8 @@ class StreamingService : LifecycleService() {
 
     var onClientConnected: (() -> Unit)? = null
     var onClientDisconnected: (() -> Unit)? = null
+    /** [screenPreviewSuppressed] changed without a viewer event (the encoder surface failed to bind). */
+    var onScreenModeChanged: (() -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
 
     private val notificationChannelReceiver = object : BroadcastReceiver() {
@@ -159,6 +169,10 @@ class StreamingService : LifecycleService() {
         private const val SNAPSHOT_CACHE_MAX_AGE_MS = 5_000L
         /** "Match stream" only reuses a streamed frame that is at most this old. */
         private const val SNAPSHOT_STREAM_FRESH_MS = 3_000L
+        /** How long a "match stream" snapshot waits for a usable live frame before taking a full still. */
+        private const val SNAPSHOT_STREAM_WAIT_MS = 4_000L
+        /** A session's first frames are skipped for this long while auto-exposure settles. */
+        private const val SNAPSHOT_SETTLE_MS = 1_000L
         /** CameraX grace period for its first analysis frame; if none arrives the session never
          *  configured and the service falls back to the Camera1 backend. */
         private const val CAMERAX_FRAME_GRACE_MS = 8_000L
@@ -312,16 +326,16 @@ class StreamingService : LifecycleService() {
     fun hasActiveClients() = encoders.any { it.hasClients() } || localRecorder?.isRecording == true || motionEnabled()
 
     /**
-     * True while H.264 viewers or a recording need the camera's encoder output. On top of frame
-     * analysis and still capture, the screen preview would then be a 4th camera stream, which most
-     * HALs can't run, so MainActivity swaps it for the "Streaming active" message. MJPEG-only
-     * streaming and motion detection stay within 3 streams and keep the preview on screen.
+     * True when the camera's encoder output is (or is about to be) bound. On top of frame analysis
+     * and still capture, CameraX's own screen preview would then be a 4th camera stream, which
+     * most HALs can't run, so MainActivity shows the GL pipe's copy of the frames instead (see
+     * [setScreenOutput]). Lenses without a surface encoder keep CameraX's preview.
      */
     fun screenPreviewSuppressed(): Boolean =
-        h264StreamingEncoder?.hasClients() == true || recordingNeeded || localRecorder?.isRecording == true ||
-            // The pipe outlives the last H.264 viewer while others still watch (no restart to
-            // shed it), and it keeps feeding the screen until the camera is next restarted.
-            (captureRunning && runningWithEncoderSurface && hasActiveClients())
+        wantsEncoderSurface() ||
+            h264StreamingEncoder?.hasClients() == true || recordingNeeded || localRecorder?.isRecording == true ||
+            // Camera1 always runs the pipe, and a session started before a fallback keeps its pipe.
+            (captureRunning && runningWithEncoderSurface)
 
     private class ScreenOutput(val surface: Surface, val width: Int, val height: Int, val displayRotation: Int)
     @Volatile private var screenOutput: ScreenOutput? = null
@@ -590,10 +604,30 @@ class StreamingService : LifecycleService() {
         }
     }
 
-    /** The H.264 surface encoder is wanted: an H.264 / RTSP viewer or a recording needs it. */
-    private fun wantsEncoderSurface(): Boolean {
-        val h264 = h264StreamingEncoder ?: return false
-        return (h264.hasClients() || recordingNeeded || localRecorder?.isRecording == true) && supportsSurfaceEncoder()
+    /**
+     * Whether the camera should bind the H.264 surface encoder. Bound whenever the lens supports
+     * it, viewers or not: an H.264 / RTSP viewer (Home Assistant on every motion event) then taps
+     * the running session instead of restarting the camera to add the encoder, which froze every
+     * viewer and reset the zoom for ~3 s. With no H.264 consumer the encoder simply isn't fed
+     * (see [encoderFeedWanted]).
+     */
+    private fun wantsEncoderSurface(): Boolean =
+        h264StreamingEncoder != null && supportsSurfaceEncoder() && encoderSurfaceFailedKey != encoderSurfaceKey()
+
+    private fun encoderSurfaceKey(): String = "${camId()}@${desiredSize()}"
+
+    /**
+     * Tell MainActivity when the screen has to switch between the pipe and CameraX's preview for
+     * a reason it can't see itself: a lens switch from the web UI, or the encoder failing to bind.
+     * Posted, so it runs after the current camera start has settled its state.
+     */
+    private fun notifyScreenModeIfChanged() {
+        launchMain {
+            val now = screenPreviewSuppressed()
+            if (now == notifiedScreenSuppressed) return@launchMain
+            notifiedScreenSuppressed = now
+            onScreenModeChanged?.invoke()
+        }
     }
 
     /**
@@ -609,10 +643,10 @@ class StreamingService : LifecycleService() {
             localRecorder?.isRecording == true || motionEnabled()
         if (needsFrames && !runningNeedsFrames) return false
         if (wantsEncoderSurface() && !runningWithEncoderSurface) return false
-        // CameraX binds the phone preview itself only without the encoder surface; with the
-        // pipe running, MainActivity shows the pipe and passes no provider.
-        // Camera1 never feeds the viewfinder, so a screen asking for it needs CameraX back.
-        if (runningPreviewProvider !== currentSurfaceProvider) return false
+        // With the pipe running (CameraX encoder surface, or Camera1) the screen is drawn from the
+        // pipe whenever MainActivity attaches it, so the screen coming and going changes nothing.
+        // Without it, CameraX binds the phone preview itself and must be bound to this provider.
+        if (!runningWithEncoderSurface && runningPreviewProvider !== currentSurfaceProvider) return false
         return true
     }
 
@@ -647,15 +681,17 @@ class StreamingService : LifecycleService() {
                 // shed-restart tears the streaming camera down.
                 bridgeTorchAcrossIdle()
                 if (currentSurfaceProvider == null) {
-                    // Last client gone and no on-screen preview: shed the H.264
-                    // surface encoder / GL pipe and keep the camera warm in a plain,
-                    // snapshot-friendly configuration. Force ignores the hasClients()
-                    // bypass so the reconfiguration actually happens.
+                    // Last client gone and no on-screen preview: drop back to the idle
+                    // configuration (CameraX instead of a Camera1 fallback) and keep the camera
+                    // warm for snapshots. Force ignores the hasClients() bypass so the
+                    // reconfiguration actually happens.
                     pendingStartJob?.cancel()
                     pendingStartJob = lifecycleScope.launch(Dispatchers.Main) {
                         kotlinx.coroutines.delay(300)
                         if (!captureRunning) return@launch   // camera stopped meanwhile
                         if (encoders.any { it.hasClients() } || currentSurfaceProvider != null || motionEnabled()) return@launch
+                        // Already the idle configuration: a restart would rebuild the same session.
+                        if (backend is CameraXCapture && runningWithEncoderSurface == wantsEncoderSurface()) return@launch
                         startCamera(force = true)
                     }
                 } else if (!runningConfigServesDemand()) {
@@ -1024,12 +1060,14 @@ class StreamingService : LifecycleService() {
         runningPreviewProvider = null      // the phone preview is CameraX-only
         backend = cap
         Log.i(TAG, "stream ${camId()} api=camera1 ${cap.chosenW}x${cap.chosenH}")
+        notifyScreenModeIfChanged()
     }
 
     private fun startCameraXBackend(want: Size) {
         // CameraX → ImageAnalysis YUV → encoders + optional Preview on the phone.
         val h264 = h264StreamingEncoder
         var h264SurfaceProvider: Preview.SurfaceProvider? = null
+        val encoderKey = encoderSurfaceKey()
 
         if (h264 != null && wantsEncoderSurface()) {
             val prefs = PreferenceManager.getDefaultSharedPreferences(this)
@@ -1044,15 +1082,16 @@ class StreamingService : LifecycleService() {
             ) { d, k, pts -> h264.broadcastH264(d, k, pts) }
 
             // Encode in the picture's shape (portrait when the camera image is upright portrait).
-            // If the encoder rejects the portrait size, fall back to the byte-buffer YUV path,
-            // which rotates in software — never to a landscape surface frame, which would make a
-            // 90°/270° stream look horizontal.
+            // If the encoder rejects that size, fall back to the byte-buffer YUV path, which
+            // rotates in software (never to a landscape surface frame, which would make a
+            // 90°/270° stream look horizontal). This runs on every camera start, so a rejected
+            // size is remembered and must never take MJPEG and snapshots down with it.
             val frame = surfaceEncoderSize(want)
             val enc = try {
                 newEncoder(frame)
             } catch (e: Exception) {
-                if (frame == want) throw e
-                Log.w(TAG, "H.264 encoder rejected ${frame.width}x${frame.height}; falling back to software-rotated YUV: ${e.message}")
+                Log.w(TAG, "H.264 encoder rejected ${frame.width}x${frame.height}; falling back to software YUV: ${e.message}")
+                encoderSurfaceFailedKey = encoderKey
                 null
             }
 
@@ -1106,7 +1145,14 @@ class StreamingService : LifecycleService() {
             onEncoderSurfaceFallback = {
                 Log.i(TAG, "CameraX SurfaceProvider fallback triggered: switching H.264 to software YUV mode")
                 h264?.setEncoder(null)
-                runningWithEncoderSurface = false   // next H.264 viewer gets a fresh attempt
+                if (runningWithEncoderSurface) {
+                    // Don't ask this lens and size for the encoder surface again (that would
+                    // restart into the same failure on every viewer change), and let the screen
+                    // go back to CameraX's own preview. Posted: we're inside startCamera() here.
+                    encoderSurfaceFailedKey = encoderKey
+                    runningWithEncoderSurface = false
+                    notifyScreenModeIfChanged()
+                }
             }
         ) { img ->
             try {
@@ -1131,7 +1177,8 @@ class StreamingService : LifecycleService() {
                 img.close()
             }
         }.also { it.start() }
-        Log.i(TAG, "stream ${camId()} api=camerax")
+        Log.i(TAG, "stream ${camId()} api=camerax encoderSurface=$runningWithEncoderSurface")
+        notifyScreenModeIfChanged()
     }
 
     private fun stopCamera() {
@@ -1424,6 +1471,15 @@ class StreamingService : LifecycleService() {
                 val targetCameraId = target.second
                 val key = if (targetFront) "front" else "back"
                 val hadViewers = hasActiveClients() || currentSurfaceProvider != null
+                val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+                // "stream": the frame the camera is already producing for the stream (same size and
+                // look as the stream); "max": a full-resolution still from the HAL.
+                val matchStream = prefs.getString("snapshot_res_${targetCameraId ?: key}", "max") == "stream"
+
+                // Falls back to a full still when no usable stream frame turns up in time.
+                fun shootFrom(b: CaptureBackend): ByteArray? =
+                    (if (matchStream) streamFrameJpeg(b, key, deadline) else null)
+                        ?: captureFrom(b, key, deadline)
 
                 // Switch to the target camera, capture, then restore the original stream / stop.
                 fun captureViaRebind(): ByteArray? {
@@ -1431,7 +1487,7 @@ class StreamingService : LifecycleService() {
                     val origCameraId = selectedCameraId
                     selectCamera(targetFront, targetCameraId)
                     switchAndWait(force = true, deadline)   // starts the camera even with no live viewers
-                    val jpeg = backend?.let { captureFrom(it, key, deadline) }
+                    val jpeg = backend?.let { shootFrom(it) }
                     frontFacing = orig
                     selectedCameraId = origCameraId
                     launchMain {
@@ -1452,13 +1508,9 @@ class StreamingService : LifecycleService() {
                 if (sameCamera) awaitCameraRestart(deadline)
                 val live = backend
                 if (live != null && sameCamera) {
-                    // "stream": reuse the last streamed frame (no camera rebind); "max": full-res capture.
-                    val prefs = PreferenceManager.getDefaultSharedPreferences(this)
-                    val idForPref = targetCameraId ?: key
-                    val res = prefs.getString("snapshot_res_$idForPref", "max")
-                    if (res == "stream") {
-                        // Only trust the cached stream frame while it's actually fresh — with no live
-                        // MJPEG viewers no frames are being encoded, so it could be minutes old.
+                    if (matchStream) {
+                        // Cheapest first: the JPEG just sent to MJPEG viewers. Only trusted while
+                        // fresh, since with no MJPEG viewers nothing is being encoded.
                         mjpegStreamingEncoder?.lastFrameFresh(SNAPSHOT_STREAM_FRESH_MS)?.let { return it }
                     }
                     // A CameraX backend bound but delivering no analysis frames can't take a still
@@ -1480,9 +1532,9 @@ class StreamingService : LifecycleService() {
                         var now = backend
                         if (now == null) { awaitCameraRestart(deadline); now = backend }
                         if (live.hasProducedFrame || (now != null && now !== live)) {
-                            // Framing, or a restart swapped in a newer session: captureFrom
-                            // always shoots from the current backend.
-                            return captureFrom(now ?: live, key, deadline) ?: freshCached(key)
+                            // Framing, or a restart swapped in a newer session: shoot from the
+                            // current backend.
+                            return shootFrom(now ?: live) ?: freshCached(key)
                         }
                         // Ran out of request time before the grace period did: that says nothing
                         // about Camera2, so don't flag the camera or force a rebind.
@@ -1490,7 +1542,7 @@ class StreamingService : LifecycleService() {
                         markCamera2Unusable(prefs)
                         return captureViaRebind()
                     }
-                    return captureFrom(live, key, deadline) ?: freshCached(key)
+                    return shootFrom(live) ?: freshCached(key)
                 }
                 return captureViaRebind()
             } finally {
@@ -1580,6 +1632,38 @@ class StreamingService : LifecycleService() {
                 null
             }
         } catch (_: Throwable) { null }
+    }
+
+    /**
+     * "Match stream" snapshot: the newest frame [live] has already delivered, rendered exactly as
+     * MJPEG viewers see it (stream size, rotate, scale, contrast, mirror). No HAL still request, so
+     * the stream is never disturbed. A session that just started gets [SNAPSHOT_SETTLE_MS] for
+     * auto-exposure first. Null if no usable frame arrives within [SNAPSHOT_STREAM_WAIT_MS].
+     */
+    private fun streamFrameJpeg(live: CaptureBackend, key: String, deadlineMs: Long): ByteArray? {
+        val renderer = mjpegStreamingEncoder ?: return null
+        val until = minOf(deadlineMs, System.currentTimeMillis() + SNAPSHOT_STREAM_WAIT_MS)
+        while (backend === live) {
+            val first = live.firstFrameAtMs
+            val frame = if (first > 0L) live.latestFrame(SNAPSHOT_STREAM_FRESH_MS) else null
+            if (frame != null && frame.atMs - first >= SNAPSHOT_SETTLE_MS) {
+                return try {
+                    renderer.renderJpeg(frame.nv21, frame.width, frame.height).also {
+                        snapCache[key] = CachedSnapshot(it, System.currentTimeMillis())
+                    }
+                } catch (e: OutOfMemoryError) {
+                    Log.e(TAG, "stream snapshot OOM")
+                    null
+                } catch (e: Exception) {
+                    Log.e(TAG, "stream snapshot: ${e.message}")
+                    null
+                }
+            }
+            if (System.currentTimeMillis() >= until) break
+            try { Thread.sleep(50) } catch (_: Exception) { break }
+        }
+        Log.w(TAG, "No usable stream frame for snapshot; taking a full still instead")
+        return null
     }
 
     /** Take one still from [b] (the backend autofocuses internally). Blocks the caller on a latch. */
