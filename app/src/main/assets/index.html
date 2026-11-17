@@ -965,8 +965,9 @@
       setPan((cx - 0.5) / reach, (cy - 0.5) / reach, false);
     }
 
-    // One arrow press moves the view by this share of its travel either side of centre.
-    const PAN_NUDGE_STEP = 0.05;
+    // One arrow press moves the view by this share of its travel either side of centre
+    // (0.01 = 1%, matching the percentages in the pan badge).
+    const PAN_NUDGE_STEP = 0.01;
     let panNudgeTimer = null;
 
     // Returns false when panning is off or the view is already against that edge.
