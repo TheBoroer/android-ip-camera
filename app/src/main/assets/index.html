@@ -521,10 +521,17 @@
 
             <label style="margin:12px 0 4px;">
               <input type="checkbox" id="motionCheckbox" onchange="sendControl('motion_detection_enabled', this.checked ? 'true' : 'false')" style="margin:0;vertical-align:middle;">
-              <span style="vertical-align:middle;">Record on Motion</span>
+              <span style="vertical-align:middle;">Detect Motion</span>
             </label>
             <div class="hint" style="margin:0 0 4px; font-size:12px; color:#ccc">
-              Keeps the camera running with no viewer connected. Motion is also reported to <a href="https://github.com/DigitallyRefined/android-ip-camera#-onvif-camera" target="_blank">ONVIF clients</a> (Home Assistant, UniFi Protect) when ONVIF is enabled.
+              Keeps the camera running with no viewer connected. Motion is reported to <a href="https://github.com/DigitallyRefined/android-ip-camera#-onvif-camera" target="_blank">ONVIF clients</a> (Home Assistant, UniFi Protect) when ONVIF is enabled.
+            </div>
+            <label style="margin:8px 0 4px 20px;">
+              <input type="checkbox" id="motionRecordCheckbox" checked onchange="sendControl('motion_record_clips', this.checked ? 'true' : 'false')" style="margin:0;vertical-align:middle;">
+              <span style="vertical-align:middle;">Record clips on phone</span>
+            </label>
+            <div class="hint" style="margin:0 0 4px 20px; font-size:12px; color:#ccc">
+              Turn off to only send motion events and let your NVR do the recording.
             </div>
 
             <div id="recordingsSection">
@@ -867,8 +874,7 @@
       if (param === 'focus' || param === 'focus_distance') return 'focusDistance';
       if (param === 'snapshot_res') return 'snapshotRes';
       // Motion detection and RTSP/substream settings are global, not lens settings.
-      if (param === 'motion_detection_enabled' || param === 'motion_sensitivity' ||
-        param === 'motion_record_stop_delay' || param.startsWith('rtsp_')) return null;
+      if (param.startsWith('motion_') || param.startsWith('rtsp_')) return null;
       return param.replace(/_([a-z])/g, (m, c) => c.toUpperCase());
     }
 
@@ -2006,11 +2012,15 @@
 
       // Rebuilt rather than assigned: a select drops any value that isn't one of its options
       if (settings.fps) renderFpsOptions(settings.fps);
+      // Accept both JSON booleans and string forms ("true"/"false"/"on"/"off"/"1"/"0").
+      const truthy = (v) => v === true || v === 1 || v === 'true' || v === 'on' || v === '1';
       const motionEl = getElById('motionCheckbox');
       if (motionEl && settings.motionDetectionEnabled !== undefined) {
-        const v = settings.motionDetectionEnabled;
-        // Accept both JSON booleans and string forms ("true"/"false"/"on"/"off"/"1"/"0").
-        motionEl.checked = v === true || v === 1 || v === 'true' || v === 'on' || v === '1';
+        motionEl.checked = truthy(settings.motionDetectionEnabled);
+      }
+      const motionRecordEl = getElById('motionRecordCheckbox');
+      if (motionRecordEl && settings.motionRecordClips !== undefined) {
+        motionRecordEl.checked = truthy(settings.motionRecordClips);
       }
       const audioGain = getElById('audioGain');
       const audioGainVal = getElById('audioGainVal');

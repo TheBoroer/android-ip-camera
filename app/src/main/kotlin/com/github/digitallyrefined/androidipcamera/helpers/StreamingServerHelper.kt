@@ -1519,6 +1519,7 @@ class StreamingServerHelper(
         val audioGain: String,
         val snapshotRes: String,
         val motionDetectionEnabled: Boolean,
+        val motionRecordClips: Boolean,
         val motionSensitivity: String,
         val motionRecordStopDelay: String,
         val onvifEnabled: Boolean,
@@ -1604,6 +1605,7 @@ class StreamingServerHelper(
                 put("audioGain", settings.audioGain)
                 put("snapshotRes", settings.snapshotRes)
                 put("motionDetectionEnabled", settings.motionDetectionEnabled)
+                put("motionRecordClips", settings.motionRecordClips)
                 put("motionSensitivity", settings.motionSensitivity)
                 put("motionRecordStopDelay", settings.motionRecordStopDelay)
                 // Whether RTSP/ONVIF is enabled. Motion detection is always available in the web UI.
@@ -1763,6 +1765,7 @@ class StreamingServerHelper(
             audioGain = prefs.getString("audio_gain", "1.0") ?: "1.0",
             snapshotRes = prefs.getString("snapshot_res_$cameraId", "max") ?: "max",
             motionDetectionEnabled = prefs.getBoolean(MotionMonitor.PREF_ENABLED, false),
+            motionRecordClips = prefs.getBoolean(MotionMonitor.PREF_RECORD, true),
             motionSensitivity = prefs.getString(MotionMonitor.PREF_SENSITIVITY, MotionMonitor.DEFAULT_SENSITIVITY.toString())
                 ?: MotionMonitor.DEFAULT_SENSITIVITY.toString(),
             motionRecordStopDelay = prefs.getString(MotionMonitor.PREF_STOP_DELAY, MotionMonitor.DEFAULT_STOP_DELAY.toString())

@@ -21,6 +21,8 @@ class MotionMonitor(
         const val PREF_ENABLED = "motion_detection_enabled"
         const val PREF_SENSITIVITY = "motion_sensitivity"
         const val PREF_STOP_DELAY = "motion_record_stop_delay"
+        /** Whether motion also records clips on the phone. Off = events only (ONVIF / relay). */
+        const val PREF_RECORD = "motion_record_clips"
         const val DEFAULT_SENSITIVITY = 5
         const val DEFAULT_STOP_DELAY = 10
         const val MAX_STOP_DELAY = 300
@@ -36,6 +38,9 @@ class MotionMonitor(
     @Volatile private var lastSampleMs = 0L
 
     val enabled get() = prefs.getBoolean(PREF_ENABLED, false)
+
+    /** Defaults to true so existing setups keep recording on motion as before. */
+    val recordClips get() = prefs.getBoolean(PREF_RECORD, true)
 
     /** Seconds to keep recording after motion has cleared (0 = stop immediately). */
     val stopDelaySeconds: Int

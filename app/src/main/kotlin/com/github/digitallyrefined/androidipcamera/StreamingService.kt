@@ -2334,7 +2334,7 @@ class StreamingService : LifecycleService() {
                 prefs.edit().putBoolean(MotionMonitor.PREF_ENABLED, enabled).apply()
                 motionMonitor?.onSettingsChanged()
                 if (!enabled) {
-                    // Turning Record on Motion off also ends any motion clip immediately.
+                    // Turning motion detection off also ends any motion clip immediately.
                     motionStopJob?.cancel()
                     motionStopJob = null
                     val recorder = localRecorder
@@ -2350,6 +2350,29 @@ class StreamingService : LifecycleService() {
                         // Motion was the only frame consumer: release the camera again.
                         stopCamera()
                         bridgeTorchAcrossIdle()
+                    }
+                }
+            }
+            MotionMonitor.PREF_RECORD -> {
+                val record = when (value.lowercase()) {
+                    "true", "on", "1" -> true
+                    "false", "off", "0" -> false
+                    else -> return
+                }
+                prefs.edit().putBoolean(MotionMonitor.PREF_RECORD, record).apply()
+                if (record) {
+                    // Motion already in progress gets a clip right away instead of waiting for the
+                    // next trigger.
+                    if (motionEnabled() && motionMonitor?.detector?.active == true) {
+                        lifecycleScope.launch(Dispatchers.IO) { startMotionRecordingIfNeeded() }
+                    }
+                } else {
+                    // Switching to events only ends any motion clip now. Manual recordings stay.
+                    motionStopJob?.cancel()
+                    motionStopJob = null
+                    val recorder = localRecorder
+                    if (recorder?.isRecording == true && recorder.trigger == LocalRecorder.Trigger.MOTION) {
+                        lifecycleScope.launch(Dispatchers.IO) { stopRecording() }
                     }
                 }
             }
@@ -2477,16 +2500,20 @@ class StreamingService : LifecycleService() {
         }
     }
 
+    private fun motionRecordsClips(): Boolean = motionMonitor?.recordClips == true
+
     private fun startMotionRecordingIfNeeded() {
-        if (!motionEnabled() || localRecorder?.isRecording == true) return
+        // Events-only mode: ONVIF and the relay already got the motion event, so the phone itself
+        // records nothing.
+        if (!motionEnabled() || !motionRecordsClips() || localRecorder?.isRecording == true) return
         val (ok, status, body) = startRecording(LocalRecorder.Trigger.MOTION)
         if (!ok) {
             Log.w(TAG, "Motion recording failed to start: $status $body")
             return
         }
-        // Record on Motion may have been turned off, or motion cleared, while the camera/encoder
-        // was starting. In both cases the clip should not linger.
-        if (!motionEnabled()) {
+        // Motion detection or clip recording may have been turned off, or motion cleared, while
+        // the camera/encoder was starting. In all cases the clip should not linger.
+        if (!motionEnabled() || !motionRecordsClips()) {
             stopRecording()
         } else if (motionMonitor?.detector?.active != true) {
             scheduleMotionRecordingStop()

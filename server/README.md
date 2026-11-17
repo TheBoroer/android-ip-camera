@@ -77,7 +77,7 @@ session reads the needed ranges from the camera again.
 
 ### Motion events
 
-When **Record on Motion** is enabled in the app and the camera is connected to
+When **Detect Motion** is enabled in the app and the camera is connected to
 the relay, the app sends a `motion` text message over its normal authenticated
 device WebSocket:
 
