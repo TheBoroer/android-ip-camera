@@ -18,6 +18,7 @@ import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -31,6 +32,8 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -79,6 +82,28 @@ class CameraXCapture(
         private set
     @Volatile override var firstFrameAtMs = 0L
         private set
+    /**
+     * True while Android refuses to open this camera for us: disabled by policy (most often a
+     * camera service started from the background, e.g. on boot, which Android 11+ denies camera
+     * access until the app is opened), in use by another app, or Do Not Disturb. No frames arrive
+     * then either, but that says nothing about Camera2, so the service must not mark the lens
+     * Camera2-broken or fall back to Camera1 (which is refused the same way).
+     */
+    @Volatile var accessBlocked = false
+        private set
+    private var observedState: LiveData<CameraState>? = null
+    private val stateObserver = Observer<CameraState> { state ->
+        when (state.error?.code) {
+            CameraState.ERROR_CAMERA_DISABLED,
+            CameraState.ERROR_CAMERA_IN_USE,
+            CameraState.ERROR_MAX_CAMERAS_IN_USE,
+            CameraState.ERROR_DO_NOT_DISTURB_MODE_ENABLED -> {
+                if (!accessBlocked) Log.w(TAG, "camera $cameraId access blocked by Android: ${state.error}")
+                accessBlocked = true
+            }
+        }
+        if (state.type == CameraState.Type.OPEN) accessBlocked = false
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var torchEnabled = false
     /** Whether the bound camera can drive the flash at all — auxiliary lenses (ultra-wide, depth)
@@ -270,6 +295,7 @@ class CameraXCapture(
                 }
             }
         }
+        watchCameraState()
         // Re-apply cached controls, since rebinding replaces the camera control.
         val cc = camera?.cameraControl
         if (torchEnabled && hasFlashUnit) try { cc?.enableTorch(true) } catch (_: Exception) {}
@@ -467,10 +493,23 @@ class CameraXCapture(
             ?.maxWithOrNull(compareBy({ it.upper - it.lower }, { it.upper }))
     } catch (e: Exception) { Log.e(TAG, "aeRange: ${e.message}"); null }
 
+    /** Follow the bound camera's open/error state (main thread; rebind() runs there). */
+    private fun watchCameraState() {
+        observedState?.removeObserver(stateObserver)
+        observedState = camera?.cameraInfo?.cameraState?.also { it.observe(owner, stateObserver) }
+    }
+
     override fun stop() {
         ready = false
         released = true               // block any in-flight capture callback from touching the camera
         mainHandler.removeCallbacksAndMessages(null)
+        // The state LiveData belongs to the camera, not this session: a later session on the same
+        // lens would otherwise still report into this stopped backend.
+        observedState?.let { st ->
+            if (Looper.myLooper() == Looper.getMainLooper()) st.removeObserver(stateObserver)
+            else mainHandler.post { st.removeObserver(stateObserver) }
+        }
+        observedState = null
         try { provider?.unbindAll() } catch (_: Exception) {}
         try { analysisExec.shutdown() } catch (_: Exception) {}
         provider = null; camera = null; imageCapture = null

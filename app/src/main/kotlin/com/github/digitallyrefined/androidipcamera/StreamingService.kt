@@ -133,6 +133,8 @@ class StreamingService : LifecycleService() {
     private val cameraMutex = Mutex()
     private var pendingStartJob: kotlinx.coroutines.Job? = null
     private var torchVerifyJob: kotlinx.coroutines.Job? = null
+    /** Queued retry of a camera Android refused; read from HTTP threads (snapshot). */
+    @Volatile private var cameraAccessRetryJob: kotlinx.coroutines.Job? = null
     @Volatile private var cameraCloseStartTime: Long = 0L
 
     var onClientConnected: (() -> Unit)? = null
@@ -176,6 +178,8 @@ class StreamingService : LifecycleService() {
         /** CameraX grace period for its first analysis frame; if none arrives the session never
          *  configured and the service falls back to the Camera1 backend. */
         private const val CAMERAX_FRAME_GRACE_MS = 8_000L
+        /** How long to wait before reopening a camera Android refused (see scheduleCameraAccessRetry). */
+        private const val CAMERA_ACCESS_RETRY_MS = 30_000L
         const val ACTION_STOP_SERVICE = "com.github.digitallyrefined.androidipcamera.STOP_SERVICE"
         const val ACTION_RESTART_NOTIFICATION = "com.github.digitallyrefined.androidipcamera.RESTART_NOTIFICATION"
         const val ACTION_RESTART_SERVER = "com.github.digitallyrefined.androidipcamera.RESTART_SERVER"
@@ -306,6 +310,9 @@ class StreamingService : LifecycleService() {
     // MainActivity attaches PreviewView here; camera restarts when a surface is set while streaming.
     fun setPreviewSurface(surfaceProvider: Preview.SurfaceProvider?) {
         currentSurfaceProvider = surfaceProvider
+        // The app is on screen, which is what gives a background-started service its camera
+        // access back: stop waiting out a refused camera and try now.
+        if (surfaceProvider != null) { cameraAccessRetryJob?.cancel(); cameraAccessRetryJob = null }
         // Recording owns the camera session: stopping or restarting the camera now would tear
         // down the encoder and finalize the file, so leave the pipeline alone until it stops.
         if (localRecorder?.isRecording == true) return
@@ -933,6 +940,10 @@ class StreamingService : LifecycleService() {
             joinRunningStream()
             return@withLock
         }
+        // Android refused the camera and a retry is queued. Viewers (re)connecting would each try
+        // again and be refused again; leave it to the retry, an explicit restart (force), or the
+        // app coming to the foreground (setPreviewSurface cancels the wait).
+        if (!force && cameraAccessRetryJob?.isActive == true) return@withLock
         Log.i(TAG, "startCamera() called. force=$force, selectedCameraId=$selectedCameraId, frontFacing=$frontFacing, currentSurfaceProvider=$currentSurfaceProvider, captureRunning=$captureRunning")
         if (!allPermissionsGranted()) {
             Log.w(TAG, "startCamera bypassed: permissions not granted")
@@ -985,6 +996,15 @@ class StreamingService : LifecycleService() {
                 // camera ... TimeoutException") — no analysis frames ever arrive. Detect that and fall
                 // back to the Camera1 backend so streaming and snapshots keep working on such devices.
                 if (needsFrames && !waitForCameraXFrame()) {
+                    if ((backend as? CameraXCapture)?.accessBlocked == true) {
+                        // Android refused the camera (service started from the background, another
+                        // app holds it, ...). Camera2 is fine and Camera1 would be refused the same
+                        // way, so flag nothing, release, and try again later.
+                        Log.w(TAG, "Camera ${camId()} access blocked by Android; not marking Camera2 broken, retrying in ${CAMERA_ACCESS_RETRY_MS / 1000}s (opening the app restores access after a background start)")
+                        stopCamera()
+                        scheduleCameraAccessRetry()
+                        return@withLock
+                    }
                     Log.w(TAG, "CameraX bound but no frames within ${CAMERAX_FRAME_GRACE_MS}ms — Camera2 session config failed on this device; falling back to Camera1")
                     stopCamera()
                     // Remember this camera is Camera2-broken (not the API preference) so the CameraX
@@ -1038,11 +1058,26 @@ class StreamingService : LifecycleService() {
         val b = backend
         if (b !is CameraXCapture) return true
         var waited = 0L
-        while (!b.hasProducedFrame && waited < CAMERAX_FRAME_GRACE_MS) {
+        // A refused open never produces a frame; no point sitting out the whole grace period.
+        while (!b.hasProducedFrame && !b.accessBlocked && waited < CAMERAX_FRAME_GRACE_MS) {
             kotlinx.coroutines.delay(100)
             waited += 100
         }
         return b.hasProducedFrame
+    }
+
+    /**
+     * Retries the camera after Android refused it ([CameraXCapture.accessBlocked]). A viewer that
+     * stays connected (Home Assistant's RTSP feed) never asks again on its own. One retry is queued
+     * at a time; a retry that is refused again queues the next.
+     */
+    private fun scheduleCameraAccessRetry() {
+        if (cameraAccessRetryJob?.isActive == true) return
+        cameraAccessRetryJob = lifecycleScope.launch(Dispatchers.Main) {
+            kotlinx.coroutines.delay(CAMERA_ACCESS_RETRY_MS)
+            cameraAccessRetryJob = null   // so a refused retry can queue the next one
+            if (!captureRunning && hasActiveClients()) debouncedStartCamera()
+        }
     }
 
     private fun startCamera1Backend(want: Size) {
@@ -1470,6 +1505,9 @@ class StreamingService : LifecycleService() {
                 val targetFront = target.first
                 val targetCameraId = target.second
                 val key = if (targetFront) "front" else "back"
+                // Android is refusing the camera and a retry is queued: opening it again for this
+                // snapshot would only be refused too (and Home Assistant asks every few seconds).
+                if (cameraAccessRetryJob?.isActive == true) return freshCached(key)
                 val hadViewers = hasActiveClients() || currentSurfaceProvider != null
                 val prefs = PreferenceManager.getDefaultSharedPreferences(this)
                 // "stream": the frame the camera is already producing for the stream (same size and
@@ -1524,11 +1562,14 @@ class StreamingService : LifecycleService() {
                             return captureViaRebind()
                         }
                         var waited = 0L
-                        while (!live.hasProducedFrame && backend === live &&
+                        while (!live.hasProducedFrame && !live.accessBlocked && backend === live &&
                             waited < CAMERAX_FRAME_GRACE_MS && System.currentTimeMillis() < deadline) {
                             try { Thread.sleep(100) } catch (_: Exception) {}
                             waited += 100
                         }
+                        // Android refused the camera: Camera2 isn't at fault and a rebind would be
+                        // refused too.
+                        if (live.accessBlocked) return freshCached(key)
                         var now = backend
                         if (now == null) { awaitCameraRestart(deadline); now = backend }
                         if (live.hasProducedFrame || (now != null && now !== live)) {
