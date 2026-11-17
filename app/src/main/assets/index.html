@@ -222,6 +222,51 @@
       cursor: pointer;
     }
 
+    .pan-pad {
+      position: relative;
+      width: 100%;
+      max-width: 240px;
+      aspect-ratio: 16 / 9;
+      background: #111;
+      border: 1px solid #444;
+      border-radius: 6px;
+      overflow: hidden;
+      touch-action: none;
+      cursor: grab;
+      user-select: none;
+    }
+
+    .pan-pad.dragging {
+      cursor: grabbing;
+    }
+
+    .pan-pad.disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .pan-window {
+      position: absolute;
+      box-sizing: border-box;
+      border: 2px solid #007AFF;
+      background: rgba(0, 122, 255, 0.2);
+      border-radius: 3px;
+      pointer-events: none;
+    }
+
+    .pan-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+
+    .pan-hint {
+      font-size: 11px;
+      color: #888;
+      margin-bottom: 20px;
+    }
+
     input[type=range]:disabled {
       opacity: 0.4;
       cursor: not-allowed;
@@ -340,6 +385,15 @@
           <label for="zoom">Zoom <span class='val-badge' id='zoomVal'>1.0x</span></label>
           <input id="zoom" type='range' min='0.1' max='8.0' step='0.1' value='1.0' data-control='zoom'
             data-badge='zoomVal' data-fmt='suffix' data-suffix='x'>
+
+          <label>Pan <span class='val-badge' id='panVal'>Centred</span></label>
+          <div class='pan-row'>
+            <div id='panPad' class='pan-pad' title='Drag to move the zoomed view'>
+              <div id='panWindow' class='pan-window'></div>
+            </div>
+            <button id='panCentre' class='btn' type='button'>Centre</button>
+          </div>
+          <div class='pan-hint' id='panHint'>Zoom in, then drag the box to aim the view.</div>
 
           <label for="exposure">Exposure <span class='val-badge' id='exposureVal'>0</span></label>
           <input id="exposure" type='range' min='-10' max='10' step='1' value='0' data-control='exposure'
@@ -772,6 +826,134 @@
     }
 
     document.querySelectorAll('[data-control]').forEach(bindControl);
+
+    // ---- Pan: move the zoomed view around the full frame ----
+    // The pad is a mini-map of the whole field of view; the blue box is the part being streamed.
+    // Pan is "x,y" in -1..1 in the directions viewers see (+x right, +y down), where +-1 puts the
+    // box against that edge. The service converts it to the sensor's axes.
+    let panX = 0, panY = 0;
+    let panDragging = false;
+    let panLastSentAt = 0;
+    let panTimer = null;
+
+    function parsePan(str) {
+      const parts = String(str ?? '').split(',');
+      const clamp = (v) => { const n = parseFloat(v); return isFinite(n) ? Math.max(-1, Math.min(1, n)) : 0; };
+      return [clamp(parts[0]), clamp(parts[1])];
+    }
+
+    function currentZoomValue() {
+      const z = parseFloat(getElById('zoom')?.value);
+      return isFinite(z) && z > 0 ? z : 1;
+    }
+
+    function panSupported() {
+      return selectedCameraInfo()?.pan?.supported === true;
+    }
+
+    function panEnabled() {
+      return panSupported() && currentZoomValue() > 1.001;
+    }
+
+    function panBadgeText(x, y) {
+      const parts = [];
+      if (Math.abs(x) >= 0.005) parts.push(`${x > 0 ? 'Right' : 'Left'} ${Math.round(Math.abs(x) * 100)}%`);
+      if (Math.abs(y) >= 0.005) parts.push(`${y > 0 ? 'Down' : 'Up'} ${Math.round(Math.abs(y) * 100)}%`);
+      return parts.length ? parts.join(', ') : 'Centred';
+    }
+
+    function renderPanPad() {
+      const pad = getElById('panPad');
+      const win = getElById('panWindow');
+      if (!pad || !win) return;
+      const enabled = panEnabled();
+      pad.classList.toggle('disabled', !enabled);
+      pad.tabIndex = enabled ? 0 : -1;
+      const centre = getElById('panCentre');
+      if (centre) centre.disabled = !panSupported() || (panX === 0 && panY === 0);
+      // Box size is the share of the frame left after zooming; keep it visible at extreme zoom.
+      const w = Math.max(0.06, Math.min(1, 1 / currentZoomValue()));
+      const left = (1 - w) / 2 * (1 + (enabled ? panX : 0));
+      const top = (1 - w) / 2 * (1 + (enabled ? panY : 0));
+      win.style.width = `${w * 100}%`;
+      win.style.height = `${w * 100}%`;
+      win.style.left = `${left * 100}%`;
+      win.style.top = `${top * 100}%`;
+      const badge = getElById('panVal');
+      if (badge) badge.textContent = panBadgeText(panX, panY);
+      const hint = getElById('panHint');
+      if (hint) {
+        hint.textContent = !panSupported() ? "This lens can't pan."
+          : !enabled ? 'Zoom in, then drag the box to aim the view.'
+          : 'Drag the box (or use the arrow keys) to aim the view.';
+      }
+    }
+
+    function sendPan(immediate) {
+      const send = () => {
+        panTimer = null;
+        panLastSentAt = Date.now();
+        sendControl('pan', `${panX.toFixed(3)},${panY.toFixed(3)}`);
+      };
+      if (panTimer) { clearTimeout(panTimer); panTimer = null; }
+      const wait = CONTROL_THROTTLE_MS - (Date.now() - panLastSentAt);
+      if (immediate || wait <= 0) send();
+      else panTimer = setTimeout(send, wait);
+    }
+
+    function setPan(x, y, immediate) {
+      panX = Math.max(-1, Math.min(1, x));
+      panY = Math.max(-1, Math.min(1, y));
+      renderPanPad();
+      sendPan(immediate);
+    }
+
+    // The pointer becomes the centre of the streamed view.
+    function panFromPointer(ev) {
+      const pad = getElById('panPad');
+      const rect = pad.getBoundingClientRect();
+      const w = Math.min(1, 1 / currentZoomValue());
+      const reach = (1 - w) / 2;
+      if (reach <= 0 || rect.width <= 0 || rect.height <= 0) return;
+      const cx = (ev.clientX - rect.left) / rect.width;
+      const cy = (ev.clientY - rect.top) / rect.height;
+      setPan((cx - 0.5) / reach, (cy - 0.5) / reach, false);
+    }
+
+    (function initPanPad() {
+      const pad = getElById('panPad');
+      if (!pad) return;
+      pad.addEventListener('pointerdown', (ev) => {
+        if (!panEnabled()) return;
+        panDragging = true;
+        pad.classList.add('dragging');
+        try { pad.setPointerCapture(ev.pointerId); } catch (_) { }
+        panFromPointer(ev);
+        ev.preventDefault();
+      });
+      pad.addEventListener('pointermove', (ev) => { if (panDragging) panFromPointer(ev); });
+      const endDrag = () => {
+        if (!panDragging) return;
+        panDragging = false;
+        pad.classList.remove('dragging');
+        sendPan(true); // make sure the final position lands
+      };
+      pad.addEventListener('pointerup', endDrag);
+      pad.addEventListener('pointercancel', endDrag);
+      pad.addEventListener('keydown', (ev) => {
+        if (!panEnabled()) return;
+        const step = ev.shiftKey ? 0.25 : 0.1;
+        const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+        const m = moves[ev.key];
+        if (!m) return;
+        ev.preventDefault();
+        setPan(panX + m[0], panY + m[1], false);
+      });
+      getElById('panCentre')?.addEventListener('click', () => setPan(0, 0, true));
+      // The box shrinks and grows with the zoom slider.
+      getElById('zoom')?.addEventListener('input', renderPanPad);
+      renderPanPad();
+    })();
 
     function getUserScale() {
       const el = getElById('scale');
@@ -1269,6 +1451,7 @@
     // Limits come from the camera's entry in /info.json; missing fields keep the defaults.
     function updateLensLimits() {
       updateZoomMax();
+      try { renderPanPad(); } catch (_) { }
       const cam = selectedCameraInfo();
       const refreshBadge = (el) => {
         const b = el.dataset.badge ? getElById(el.dataset.badge) : null;
@@ -1494,6 +1677,11 @@
         zoom.value = settings.zoom;
         if (zoomVal) zoomVal.textContent = `${settings.zoom}x`;
       }
+      try {
+        // Don't let a refresh yank the box out from under an active drag or an unsent move.
+        if (!panDragging && !panTimer) [panX, panY] = parsePan(settings.pan);
+        renderPanPad();
+      } catch (_) { }
       const scale = getElById('scale');
       const scaleVal = getElById('scaleVal');
       if (scale && settings.scale) {

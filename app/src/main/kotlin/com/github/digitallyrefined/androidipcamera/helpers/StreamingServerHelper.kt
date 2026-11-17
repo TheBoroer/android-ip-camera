@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -1336,6 +1337,7 @@ class StreamingServerHelper(
             // Known keys to remove for a camera
             val keys = listOf(
                 "zoom_$cameraId", "zoom_$physical",
+                "pan_$cameraId", "pan_$physical",
                 "exposure_$cameraId", "exposure_$physical",
                 "focus_$cameraId", "focus_$physical",
                 "camera_rotate_$cameraId", "camera_rotate_$physical",
@@ -1359,6 +1361,7 @@ class StreamingServerHelper(
                 val defaults = mapOf(
                     "resolution" to "auto",
                     "zoom" to String.format(Locale.US, "%.1f", minZoom),
+                    "pan" to "0,0",
                     "exposure" to "0",
                     "focus_distance" to "-1",
                     "scale" to "1.0",
@@ -1484,6 +1487,8 @@ class StreamingServerHelper(
         val exposure: ExposureRange? = null,
         val focusAdjustable: Boolean? = null,
         val maxFps: Int? = null,
+        // True when the HAL can move the zoomed crop window off-centre (pan while zoomed).
+        val panSupported: Boolean? = null,
     )
 
     // Exposure compensation range in camera index units; one index step equals [step] EV.
@@ -1558,6 +1563,7 @@ class StreamingServerHelper(
                             put("focus", JSONObject().apply { put("adjustable", adjustable) })
                         }
                         camera.maxFps?.let { put("maxFps", it) }
+                        camera.panSupported?.let { put("pan", JSONObject().apply { put("supported", it) }) }
                         put("sizes", JSONArray().apply {
                             camera.sizes.forEach { size ->
                                 put(JSONObject().apply {
@@ -1681,6 +1687,9 @@ class StreamingServerHelper(
             val defaultMin = String.format(Locale.US, "%.1f", cam.minZoom ?: 1.0f)
             val zoomVal = storedPrefString(defaultMin, "zoom_") ?: defaultMin
             map["zoom"] = zoomVal
+
+            // Pan ("x,y" in -1..1, viewer directions)
+            map["pan"] = storedPrefString("0,0", "pan_") ?: "0,0"
 
             // Exposure
             map["exposure"] = storedPrefString("0", "exposure_") ?: "0"
@@ -1916,11 +1925,19 @@ class StreamingServerHelper(
                     ?.let { it > 0f }
                 val maxFps = lensCharacteristic(source, CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                     ?.maxOfOrNull { it.upper }
+                // Panning moves the sensor crop window, so it needs a HAL that crops anywhere
+                // (FREEFORM) and some digital zoom headroom. A physical lens inside a logical
+                // camera is excluded: the logical request's crop doesn't reach its stream.
+                val panSupported = source.physicalId == null &&
+                    source.characteristics.get(CameraCharacteristics.SCALER_CROPPING_TYPE) ==
+                        CameraMetadata.SCALER_CROPPING_TYPE_FREEFORM &&
+                    (source.characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f) > 1f
                 InfoCamera(
                     source.id, source.facing, label, sizes, hasFlash, sensorOrientation, minZoom, maxZoom,
                     exposure = exposure,
                     focusAdjustable = focusAdjustable,
                     maxFps = maxFps,
+                    panSupported = panSupported,
                 )
             }
         } catch (_: Throwable) {

@@ -22,6 +22,13 @@ interface CaptureBackend {
     fun setTorch(on: Boolean)
     fun setExposure(ev: Int)
     fun setZoom(ratio: Float)
+    /**
+     * Moves the zoomed view off-centre. [x] and [y] are in -1f..1f along the sensor's own axes
+     * (unrotated, unmirrored): 0 keeps the view centred, ±1 pushes it to that edge of the full
+     * field of view. Has no visible effect at or below 1x zoom. Backends that can't move the crop
+     * window (Camera1, or HALs with CENTER_ONLY cropping) ignore it.
+     */
+    fun setPan(x: Float, y: Float) {}
     fun triggerAutoFocus()
     /**
      * Manual focus. [distance] in 0f..1f is a normalized fixed focus distance
