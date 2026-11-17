@@ -11,6 +11,9 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import androidx.camera.core.ImageProxy
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Hardware H.264 encoder. Two input modes:
@@ -32,7 +35,14 @@ class H264HardwareEncoder(
     private val onNal: (ByteArray, Boolean, Long) -> Unit
 ) {
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    private val codecLock = Any()
+    /**
+     * Guards the codec against release. MediaCodec supports feeding input and draining output from
+     * different threads at once, so [feed] and [drainLoop] share the read side and run in parallel;
+     * only release takes the write side. A single plain lock made the drain thread (which waits on
+     * dequeueOutputBuffer while holding it, then immediately re-takes it) starve [feed] for whole
+     * seconds, which stalled the camera analyzer thread and every stream fed from it.
+     */
+    private val codecLock = ReentrantReadWriteLock()
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var codecReleased = false
     var inputSurface: Surface? = null
@@ -106,8 +116,8 @@ class H264HardwareEncoder(
      */
     fun feed(image: ImageProxy, ptsUs: Long, mirror: Boolean = false, rotation: Int = 0) {
         if (useSurface) return
-        synchronized(codecLock) {
-            if (!running) return
+        codecLock.read {
+            if (!running || codecReleased) return
             try {
                 val idx = codec.dequeueInputBuffer(2000)
                 if (idx < 0) return
@@ -176,9 +186,10 @@ class H264HardwareEncoder(
     }
 
     /**
-     * Rotate a densely packed YUV420 buffer (as produced by [toYuv420] — NV12 interleaved UV or I420
-     * planar UV per [semiPlanar]) into [dst] by a 90° multiple. [mirror] mirrors the source frame
-     * horizontally before rotation, matching the MJPEG encoder's mirror-then-rotate behaviour.
+     * Rotate a densely packed YUV420 buffer (as produced by [toYuv420]: NV12 interleaved UV or I420
+     * planar UV per [semiPlanar]) clockwise into [dst] by a 90° multiple. [mirror] mirrors the
+     * source horizontally first. Shares [YuvRotation] with the MJPEG encoder so both streams turn
+     * the same way.
      */
     private fun rotateYuv(
         src: ByteArray,
@@ -189,74 +200,8 @@ class H264HardwareEncoder(
         semiPlanar: Boolean,
         dst: ByteArray
     ) {
-        val swap = rotation == 90 || rotation == 270
-        val dstW = if (swap) srcH else srcW
-        val dstH = if (swap) srcW else srcH
-
-        val cw = srcW / 2; val ch = srcH / 2
-        val dcw = dstW / 2; val dch = dstH / 2
-
-        // Y plane
-        for (dy in 0 until dstH) {
-            val dRowOff = dy * dstW
-            for (dx in 0 until dstW) {
-                val (sx, sy) = rotatedSrcCoords(dx, dy, srcW, srcH, rotation, mirror)
-                dst[dRowOff + dx] = src[sy * srcW + sx]
-            }
-        }
-
-        if (semiPlanar) {
-            // NV12: U,V interleaved, one block of cw x ch pixels (2 bytes each)
-            val sOff = srcW * srcH
-            val dOff = dstW * dstH
-            for (dy in 0 until dch) {
-                val dRowOff = dOff + dy * dcw * 2
-                for (dx in 0 until dcw) {
-                    val (sx, sy) = rotatedSrcCoords(dx, dy, cw, ch, rotation, mirror)
-                    val sIdx = sOff + (sy * cw + sx) * 2
-                    val dIdx = dRowOff + dx * 2
-                    dst[dIdx] = src[sIdx]
-                    dst[dIdx + 1] = src[sIdx + 1]
-                }
-            }
-        } else {
-            // I420: planar U then V, each cw x ch
-            val uOff = srcW * srcH
-            val vOff = srcW * srcH + cw * ch
-            val duOff = dstW * dstH
-            val dvOff = dstW * dstH + dcw * dch
-            for (dy in 0 until dch) {
-                val dRowOffU = duOff + dy * dcw
-                val dRowOffV = dvOff + dy * dcw
-                for (dx in 0 until dcw) {
-                    val (sx, sy) = rotatedSrcCoords(dx, dy, cw, ch, rotation, mirror)
-                    val sIdx = sy * cw + sx
-                    dst[dRowOffU + dx] = src[uOff + sIdx]
-                    dst[dRowOffV + dx] = src[vOff + sIdx]
-                }
-            }
-        }
-    }
-
-    /** Map a destination pixel in a plane of width [sw] x height [sh] back to its source pixel after
-     *  rotating [rotation]° (clockwise) and optionally mirroring the source horizontally first. */
-    private fun rotatedSrcCoords(
-        dx: Int,
-        dy: Int,
-        sw: Int,
-        sh: Int,
-        rotation: Int,
-        mirror: Boolean
-    ): Pair<Int, Int> {
-        val sx: Int
-        val sy: Int
-        when (rotation % 360) {
-            90 -> { sx = sw - 1 - dy; sy = dx }
-            180 -> { sx = sw - 1 - dx; sy = sh - 1 - dy }
-            270 -> { sx = dy; sy = sh - 1 - dx }
-            else -> { sx = dx; sy = dy }
-        }
-        return if (mirror) (sw - 1 - sx) to sy else sx to sy
+        if (semiPlanar) YuvRotation.rotateSemiPlanar(src, srcW, srcH, rotation, mirror, dst)
+        else YuvRotation.rotatePlanar(src, srcW, srcH, rotation, mirror, dst)
     }
 
     private fun mirrorYuvArray(arr: ByteArray, w: Int, h: Int) {
@@ -308,7 +253,7 @@ class H264HardwareEncoder(
     }
 
     /**
-     * Write a densely packed YUV420 buffer (as produced by [rotateYuv] — NV12 interleaved UV or I420
+     * Write a densely packed YUV420 buffer (as produced by [rotateYuv]: NV12 interleaved UV or I420
      * planar U,V per [semiPlanar]) into the codec's input [Image] planes, honouring each plane's
      * rowStride/pixelStride. This is the safe counterpart to [copyPlane]: it lets the hardware encoder
      * consume the rotated frame at its native layout instead of tight-packed buffer bytes.
@@ -562,14 +507,14 @@ class H264HardwareEncoder(
         var partialPtsUs = 0L
         try {
             while (running) {
-                val idx = synchronized(codecLock) { codec.dequeueOutputBuffer(info, 10000) }
+                val idx = codecLock.read { if (codecReleased) return; codec.dequeueOutputBuffer(info, 10000) }
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val format = synchronized(codecLock) { codec.outputFormat }
+                    val format = codecLock.read { if (codecReleased) return; codec.outputFormat }
                     cacheCodecSpecificData(format)
                 } else if (idx >= 0) {
                     var prepared: H264ParameterSetCache.AccessUnit? = null
                     try {
-                        val buf = synchronized(codecLock) { codec.getOutputBuffer(idx) }
+                        val buf = codecLock.read { if (codecReleased) null else codec.getOutputBuffer(idx) }
                         if (buf != null && info.size > 0) {
                             buf.position(info.offset)
                             buf.limit(info.offset + info.size)
@@ -590,7 +535,7 @@ class H264HardwareEncoder(
                             }
                         }
                     } finally {
-                        synchronized(codecLock) { codec.releaseOutputBuffer(idx, false) }
+                        codecLock.read { if (!codecReleased) codec.releaseOutputBuffer(idx, false) }
                     }
                     // Never retain a MediaCodec output buffer while network work is scheduled.
                     prepared?.let {
@@ -635,7 +580,7 @@ class H264HardwareEncoder(
     }
 
     private fun checkRelease() {
-        synchronized(codecLock) {
+        codecLock.write {
             val shouldRelease = when {
                 !useSurface -> true
                 !hasSurfaceBeenProvided && isStopped -> {
@@ -658,7 +603,7 @@ class H264HardwareEncoder(
     }
 
     private fun doRealRelease() {
-        synchronized(codecLock) {
+        codecLock.write {
             if (codecReleased) return
             codecReleased = true
             try { codec.stop() } catch (_: Exception) {}

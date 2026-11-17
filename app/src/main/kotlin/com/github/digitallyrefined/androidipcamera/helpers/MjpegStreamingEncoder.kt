@@ -75,7 +75,7 @@ class MjpegStreamingEncoder(
                     nv21RowBuffer = ByteArray(image.planes[0].rowStride)
                 }
             }
-            broadcastJpeg(renderJpeg(nv21, image.width, image.height))
+            broadcastJpeg(render(nv21, image.width, image.height, reuseScratch = true))
         } catch (e: OutOfMemoryError) {
             handleOutOfMemory("processFrame")
         } catch (e: Exception) {
@@ -87,7 +87,21 @@ class MjpegStreamingEncoder(
      * Encodes one NV21 frame exactly as MJPEG viewers see it: the active camera's rotate, scale,
      * contrast and mirror settings applied. Shared with "match stream" snapshots. Thread-safe.
      */
-    fun renderJpeg(nv21: ByteArray, width: Int, height: Int): ByteArray {
+    fun renderJpeg(nv21: ByteArray, width: Int, height: Int): ByteArray =
+        render(nv21, width, height, reuseScratch = false)
+
+    // Scratch buffer for the turned frame, reused across stream frames. Only the frame thread
+    // reuses it; snapshots render on other threads and get a fresh array.
+    @Volatile private var turnScratch: ByteArray? = null
+
+    private fun turnBuffer(size: Int, reuse: Boolean): ByteArray {
+        if (!reuse) return ByteArray(size)
+        val cached = turnScratch
+        if (cached != null && cached.size == size) return cached
+        return ByteArray(size).also { turnScratch = it }
+    }
+
+    private fun render(nv21: ByteArray, width: Int, height: Int, reuseScratch: Boolean): ByteArray {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val camId = prefs.getString("camera_id", null)
         // Rotation is controlled only by the per-camera rotate= setting; the camera's
@@ -115,6 +129,19 @@ class MjpegStreamingEncoder(
         } else false
 
         val quality = DeviceMemoryHelper.mjpegJpegQuality(context)
+
+        if (YuvRotation.isQuarterTurn(totalRotation) && (totalRotation != 0 || mirror)) {
+            // Turn the raw frame and compress it once. The Bitmap path below compresses, decodes,
+            // turns and compresses again, which is most of the CPU time on slower phones.
+            val turned = turnBuffer(nv21.size, reuseScratch)
+            YuvRotation.rotateSemiPlanar(nv21, width, height, totalRotation, mirror, turned)
+            val swap = YuvRotation.swapsSides(totalRotation)
+            val jpeg = convertNV21toJPEG(turned, if (swap) height else width, if (swap) width else height, quality)
+            return if (scaleFactor != 1.0f || contrastValue != 0) {
+                applyTransformations(jpeg, 0, scaleFactor, contrastValue, quality, mirror = false)
+            } else jpeg
+        }
+
         val jpegBytes = convertNV21toJPEG(nv21, width, height, quality)
         val needsTransform = totalRotation != 0 || scaleFactor != 1.0f || contrastValue != 0 || mirror
         return if (needsTransform) {
@@ -134,7 +161,7 @@ class MjpegStreamingEncoder(
             if (currentTime - lastFrameTime < delay) return
             lastFrameTime = currentTime
 
-            broadcastJpeg(renderJpeg(nv21, width, height))
+            broadcastJpeg(render(nv21, width, height, reuseScratch = true))
         } catch (e: OutOfMemoryError) {
             handleOutOfMemory("processNv21Frame")
         } catch (e: Exception) {
@@ -282,6 +309,7 @@ class MjpegStreamingEncoder(
         lastJpeg = null
         nv21Buffer = null
         nv21RowBuffer = null
+        turnScratch = null
         if (severe) {
             DeviceMemoryHelper.updateMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
         }
