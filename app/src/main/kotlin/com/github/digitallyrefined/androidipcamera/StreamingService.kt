@@ -184,6 +184,22 @@ class StreamingService : LifecycleService() {
         const val ACTION_RESTART_NOTIFICATION = "com.github.digitallyrefined.androidipcamera.RESTART_NOTIFICATION"
         const val ACTION_RESTART_SERVER = "com.github.digitallyrefined.androidipcamera.RESTART_SERVER"
         const val ACTION_START_SERVER = "com.github.digitallyrefined.androidipcamera.START_SERVER"
+
+        /**
+         * Turns a pan in viewer directions (+x right, +y down on the streamed picture) into the
+         * sensor's own axes. The stream is the sensor frame turned clockwise by [rotation] (a
+         * multiple of 90) and then flipped left-right if [mirror], so this undoes the flip first
+         * and then turns back.
+         */
+        internal fun viewerPanToSensor(x: Float, y: Float, rotation: Int, mirror: Boolean): Pair<Float, Float> {
+            val ux = if (mirror) -x else x
+            return when (((rotation % 360) + 360) % 360) {
+                90 -> y to -ux
+                180 -> -ux to -y
+                270 -> -y to ux
+                else -> ux to y
+            }
+        }
     }
 
     inner class LocalBinder : Binder() { fun getService(): StreamingService = this@StreamingService }
@@ -1382,6 +1398,32 @@ class StreamingService : LifecycleService() {
             else -> null
         }
         focus?.toFloatOrNull()?.let { b.setManualFocus(it) }
+
+        applyPan(b)
+    }
+
+    /** Per-camera pan as "x,y" in viewer directions (token then physical id fallback); (0, 0) if unset. */
+    private fun readPanPref(): Pair<Float, Float> {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        val id = camId()
+        val phys = id.substringAfter(':', id)
+        val raw = when {
+            prefs.contains("pan_$id") -> prefs.getString("pan_$id", null)
+            prefs.contains("pan_$phys") -> prefs.getString("pan_$phys", null)
+            else -> null
+        } ?: return 0f to 0f
+        val parts = raw.split(',')
+        val x = parts.getOrNull(0)?.toFloatOrNull()?.takeIf { it.isFinite() } ?: 0f
+        val y = parts.getOrNull(1)?.toFloatOrNull()?.takeIf { it.isFinite() } ?: 0f
+        return x.coerceIn(-1f, 1f) to y.coerceIn(-1f, 1f)
+    }
+
+    /** Sends the stored pan to [b], converted from the viewer's directions to the sensor's axes. */
+    private fun applyPan(b: CaptureBackend?) {
+        b ?: return
+        val (vx, vy) = readPanPref()
+        val (sx, sy) = viewerPanToSensor(vx, vy, quantizedRotation(readRotatePref()), readMirrorPref())
+        b.setPan(sx, sy)
     }
 
     /** Rear camera id that owns the flash unit (usually the main lens). Auxiliary rear lenses on
@@ -1858,6 +1900,16 @@ class StreamingService : LifecycleService() {
                 if (physicalId.isNotBlank() && physicalId != id) prefs.edit().putString("zoom_$physicalId", zStr).apply()
                 launchMain { backend?.setZoom(z) }
             }
+            "pan" -> {
+                // "x,y" in -1..1 on the picture as viewers see it: +x right, +y down
+                val parts = value.split(',')
+                val x = parts.getOrNull(0)?.trim()?.toFloatOrNull()?.takeIf { it.isFinite() } ?: return
+                val y = parts.getOrNull(1)?.trim()?.toFloatOrNull()?.takeIf { it.isFinite() } ?: return
+                val pStr = String.format(Locale.US, "%.3f,%.3f", x.coerceIn(-1f, 1f), y.coerceIn(-1f, 1f))
+                prefs.edit().putString("pan_$id", pStr).apply()
+                if (physicalId.isNotBlank() && physicalId != id) prefs.edit().putString("pan_$physicalId", pStr).apply()
+                launchMain { applyPan(backend) }
+            }
             "focus_distance" -> {
                 val f = value.toFloatOrNull() ?: return
                 if (f < 0f) {
@@ -1920,6 +1972,9 @@ class StreamingService : LifecycleService() {
                 val q = quantizedRotation(norm)
                 glPipe?.rotation = q
                 cameraXGlPipe?.rotation = q
+                // The pan is stored in viewer directions, so a turn changes which sensor edge it
+                // points at.
+                launchMain { applyPan(backend) }
                 // The surface encoder's frame follows the picture's shape, so a quarter turn needs
                 // a new encoder (the byte-buffer encoder resizes itself per frame). Applies to both
                 // the CameraX and Camera1 GL pipes. Not while recording: restarting the camera
@@ -1954,6 +2009,7 @@ class StreamingService : LifecycleService() {
                     val enabled = value == "true"
                     glPipe?.mirror = enabled
                     cameraXGlPipe?.mirror = enabled
+                    launchMain { applyPan(backend) }   // a flip swaps left and right
                 }
             }
             "api" -> {

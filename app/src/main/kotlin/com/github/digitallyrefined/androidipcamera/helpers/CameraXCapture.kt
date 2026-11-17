@@ -5,6 +5,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -36,6 +38,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 /**
  * Global/modern backend (CameraX). The live stream is fed from ImageAnalysis (YUV → encoder) — it
@@ -124,6 +127,9 @@ class CameraXCapture(
     @Volatile private var exposureIndex: Int? = null
     // Cached manual focus (0f..1f) so it can be re-applied after an async (re)bind; null = autofocus.
     @Volatile private var manualFocus: Float? = null
+    // Cached pan on the sensor's own axes (-1..1). (0, 0) is centred and leaves zoom to CameraX.
+    @Volatile private var panX = 0f
+    @Volatile private var panY = 0f
     private val main = ContextCompat.getMainExecutor(ctx)
     private val analysisExec = Executors.newSingleThreadExecutor()
 
@@ -301,7 +307,7 @@ class CameraXCapture(
         if (torchEnabled && hasFlashUnit) try { cc?.enableTorch(true) } catch (_: Exception) {}
         zoomRatio?.let { applyZoomWithRetry(it) }
         exposureIndex?.let { try { cc?.setExposureCompensationIndex(it) } catch (_: Exception) {} }
-        manualFocus?.let { setManualFocus(it) }
+        applyInteropOptions()   // manual focus and pan
     }
 
     /**
@@ -435,16 +441,29 @@ class CameraXCapture(
         }
     }
     override fun setExposure(ev: Int) { exposureIndex = ev; try { camera?.cameraControl?.setExposureCompensationIndex(ev) } catch (_: Exception) {} }
-    override fun setZoom(ratio: Float) { zoomRatio = ratio; applyZoomWithRetry(ratio) }
+    override fun setZoom(ratio: Float) {
+        zoomRatio = ratio
+        applyZoomWithRetry(ratio)
+        // A panned view carries the zoom in its crop window, which has to be resized to match.
+        if (panX != 0f || panY != 0f) applyInteropOptions()
+    }
+
+    override fun setPan(x: Float, y: Float) {
+        panX = x.coerceIn(-1f, 1f)
+        panY = y.coerceIn(-1f, 1f)
+        applyInteropOptions()
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     override fun triggerAutoFocus() {
         try {
             val cam = camera ?: return
             // Drop any manual-focus override, else the lingering CONTROL_AF_MODE_OFF
-            // defeats the AF scan below.
+            // defeats the AF scan below. The pan override stays.
             manualFocus = null
-            try { Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions() } catch (_: Exception) {}
-            val pt = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
+            applyInteropOptions()
+            val (fx, fy) = panMeteringCentre(cam)
+            val pt = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(fx, fy)
             cam.cameraControl.startFocusAndMetering(
                 FocusMeteringAction.Builder(pt, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
                     .setAutoCancelDuration(3, TimeUnit.SECONDS).build())
@@ -456,30 +475,97 @@ class CameraXCapture(
      * in diopters (0f = infinity, 1f = the lens' minimum focus distance / nearest). A negative
      * value clears the override and restores continuous autofocus.
      */
-    @OptIn(ExperimentalCamera2Interop::class)
     override fun setManualFocus(distance: Float) {
-        val cam = camera ?: run { manualFocus = distance.takeIf { it >= 0f }; return }
+        manualFocus = distance.takeIf { it >= 0f }?.coerceIn(0f, 1f)
+        applyInteropOptions()
+    }
+
+    /**
+     * Pushes every Camera2 interop override this backend owns (manual focus and the panned crop
+     * window) as one set. Camera2CameraControl replaces its whole option set on each call, so
+     * focus and pan always have to be written together or one would wipe out the other.
+     * Interop options win over CameraX's own zoom request, which is what lets the crop move.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyInteropOptions() {
+        val cam = camera ?: return
         try {
             val c2 = Camera2CameraControl.from(cam.cameraControl)
-            if (distance < 0f) {
-                // Clear the override so CameraX resumes its own continuous AF.
-                manualFocus = null
-                c2.clearCaptureRequestOptions()
-                return
+            val info = Camera2CameraInfo.from(cam.cameraInfo)
+            val options = CaptureRequestOptions.Builder()
+            var any = false
+            manualFocus?.let { norm ->
+                // Nearest focus in diopters; 0f (fixed-focus lens) leaves us at infinity, which is fine.
+                val minDist = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                options.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                options.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, norm * minDist)
+                any = true
             }
-            val norm = distance.coerceIn(0f, 1f)
-            manualFocus = norm
-            // Nearest focus in diopters; 0f (fixed-focus lens) leaves us at infinity, which is fine.
-            val minDist = Camera2CameraInfo.from(cam.cameraInfo)
-                .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            c2.captureRequestOptions = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                .setCaptureRequestOption(
-                    CaptureRequest.LENS_FOCUS_DISTANCE, norm * minDist)
-                .build()
-        } catch (e: Exception) { Log.e(TAG, "manualFocus: ${e.message}") }
+            panCropRegion(info)?.let { crop ->
+                // The crop window already holds the whole zoom. Pin the zoom ratio at 1x so an
+                // Android 11+ HAL doesn't zoom into the crop a second time.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    info.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null) {
+                    options.setCaptureRequestOption(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
+                }
+                options.setCaptureRequestOption(CaptureRequest.SCALER_CROP_REGION, crop)
+                any = true
+            }
+            if (any) c2.captureRequestOptions = options.build() else c2.clearCaptureRequestOptions()
+        } catch (e: Exception) { Log.e(TAG, "interop options: ${e.message}") }
     }
+
+    /** Zoom the pan acts on: the cached ratio capped at the sensor's digital zoom limit. */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun panZoom(info: Camera2CameraInfo): Float {
+        val max = info.getCameraCharacteristic(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        return (zoomRatio ?: 1f).coerceAtMost(max.coerceAtLeast(1f))
+    }
+
+    /**
+     * The sensor crop window for the cached zoom and pan, or null when CameraX's own centred zoom
+     * should run instead: pan centred, zoom at or below 1x, a HAL that only crops from the centre
+     * (CENTER_ONLY), or a physical lens inside a logical camera (the logical request's crop
+     * doesn't reach a physical stream).
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun panCropRegion(info: Camera2CameraInfo): Rect? {
+        if (panX == 0f && panY == 0f) return null
+        if (physicalCameraId != null) return null
+        if (info.getCameraCharacteristic(CameraCharacteristics.SCALER_CROPPING_TYPE) !=
+            CameraMetadata.SCALER_CROPPING_TYPE_FREEFORM) return null
+        val zoom = panZoom(info)
+        if (zoom <= 1.001f) return null
+        val active = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        // Crop coordinates are relative to the active array's own top-left corner.
+        val aw = active.width()
+        val ah = active.height()
+        val w = (aw / zoom).roundToInt().coerceIn(1, aw)
+        val h = (ah / zoom).roundToInt().coerceIn(1, ah)
+        val left = ((aw - w) / 2f * (1f + panX)).roundToInt().coerceIn(0, aw - w)
+        val top = ((ah - h) / 2f * (1f + panY)).roundToInt().coerceIn(0, ah - h)
+        return Rect(left, top, left + w, top + h)
+    }
+
+    /**
+     * The panned view's centre as a 0..1 metering point, so autofocus lands on what the viewer
+     * sees rather than the middle of the full sensor. CameraX maps metering points onto the
+     * full active array when the HAL zooms by ratio (Android 11+), and onto its own centred crop
+     * otherwise, so the offset is expressed in whichever frame it will use.
+     */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun panMeteringCentre(cam: androidx.camera.core.Camera): Pair<Float, Float> = try {
+        val info = Camera2CameraInfo.from(cam.cameraInfo)
+        if (panCropRegion(info) == null) 0.5f to 0.5f else {
+            val zoom = panZoom(info)
+            val ratioZoom = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                info.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+            // Pan offset as a fraction of the full field of view
+            val reach = (1f - 1f / zoom) / 2f
+            val scale = if (ratioZoom) 1f else zoom
+            (0.5f + panX * reach * scale).coerceIn(0f, 1f) to (0.5f + panY * reach * scale).coerceIn(0f, 1f)
+        }
+    } catch (_: Exception) { 0.5f to 0.5f }
 
     /** The camera's WIDEST advertised AE FPS range — leaves auto-exposure fully free while giving legacy
      *  HALs the explicit range they need to not stall the analysis stream. Not a fixed-fps lock. */
