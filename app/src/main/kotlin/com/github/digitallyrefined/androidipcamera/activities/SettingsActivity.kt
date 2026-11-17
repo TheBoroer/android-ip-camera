@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.documentfile.provider.DocumentFile
@@ -13,6 +14,7 @@ import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.PreferenceManager
+import com.github.digitallyrefined.androidipcamera.BootReceiver
 import com.github.digitallyrefined.androidipcamera.R
 import com.github.digitallyrefined.androidipcamera.StreamingService
 import com.github.digitallyrefined.androidipcamera.helpers.InputValidator
@@ -64,6 +66,27 @@ class SettingsActivity : AppCompatActivity() {
                     restartStreamingServer()
                     true
                 }
+            }
+
+            // Start on boot only gets the camera if the app can open itself after boot, which
+            // needs "Display over other apps". Send the user to that page when they turn it on.
+            findPreference<androidx.preference.CheckBoxPreference>("start_on_boot")?.setOnPreferenceChangeListener { _, newValue ->
+                if (newValue == true && !BootReceiver.canOpenFromBackground(requireContext())) {
+                    Toast.makeText(
+                        requireContext(),
+                        "Allow \"Display over other apps\" so the camera can start after a reboot",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${requireContext().packageName}")
+                            )
+                        )
+                    } catch (_: Exception) { }
+                }
+                true
             }
 
             val secureStorage = SecureStorage(requireContext())

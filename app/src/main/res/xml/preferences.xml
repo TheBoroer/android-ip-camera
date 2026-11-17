@@ -26,7 +26,7 @@
         <CheckBoxPreference
             android:key="start_on_boot"
             android:title="Start on Boot"
-            android:summary="Start the camera server automatically after the device restarts"
+            android:summary="Start the camera server and open the app after the device restarts (needs &quot;Display over other apps&quot;)"
             android:defaultValue="false" />
         <EditTextPreference
             android:key="server_port"
