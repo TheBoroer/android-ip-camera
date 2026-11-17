@@ -236,6 +236,13 @@
       user-select: none;
     }
 
+    /* Portrait streams (rotated 90/270): size the pad by height so it doesn't tower over the panel. */
+    .pan-pad.portrait {
+      width: auto;
+      max-width: none;
+      height: 180px;
+    }
+
     .pan-pad.dragging {
       cursor: grabbing;
     }
@@ -256,9 +263,32 @@
 
     .pan-row {
       display: flex;
-      align-items: flex-end;
+      align-items: center;
       gap: 10px;
       margin-bottom: 6px;
+    }
+
+    .pan-nudge {
+      display: grid;
+      grid-template-columns: repeat(3, 34px);
+      grid-template-rows: repeat(3, 34px);
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .pan-nudge .btn {
+      padding: 0;
+      font-size: 16px;
+      line-height: 1;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    .pan-nudge .btn:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
     }
 
     .pan-hint {
@@ -391,9 +421,19 @@
             <div id='panPad' class='pan-pad' title='Drag to move the zoomed view'>
               <div id='panWindow' class='pan-window'></div>
             </div>
-            <button id='panCentre' class='btn' type='button'>Centre</button>
+            <div class='pan-nudge'>
+              <span></span>
+              <button class='btn' type='button' data-pan-nudge='0,-1' title='Aim up' aria-label='Aim up'>&uarr;</button>
+              <span></span>
+              <button class='btn' type='button' data-pan-nudge='-1,0' title='Aim left' aria-label='Aim left'>&larr;</button>
+              <button id='panCentre' class='btn' type='button' title='Centre' aria-label='Centre'>&#x25CE;</button>
+              <button class='btn' type='button' data-pan-nudge='1,0' title='Aim right' aria-label='Aim right'>&rarr;</button>
+              <span></span>
+              <button class='btn' type='button' data-pan-nudge='0,1' title='Aim down' aria-label='Aim down'>&darr;</button>
+              <span></span>
+            </div>
           </div>
-          <div class='pan-hint' id='panHint'>Zoom in, then drag the box to aim the view.</div>
+          <div class='pan-hint' id='panHint'>Zoom in, then drag the box or use the arrows to aim the view.</div>
 
           <label for="exposure">Exposure <span class='val-badge' id='exposureVal'>0</span></label>
           <input id="exposure" type='range' min='-10' max='10' step='1' value='0' data-control='exposure'
@@ -868,9 +908,14 @@
       if (!pad || !win) return;
       const enabled = panEnabled();
       pad.classList.toggle('disabled', !enabled);
-      pad.tabIndex = enabled ? 0 : -1;
       const centre = getElById('panCentre');
       if (centre) centre.disabled = !panSupported() || (panX === 0 && panY === 0);
+      // Each arrow greys out once the view is against that edge.
+      document.querySelectorAll('[data-pan-nudge]').forEach((btn) => {
+        const [dx, dy] = btn.dataset.panNudge.split(',').map(Number);
+        btn.disabled = !enabled || (dx < 0 && panX <= -1) || (dx > 0 && panX >= 1)
+          || (dy < 0 && panY <= -1) || (dy > 0 && panY >= 1);
+      });
       // Box size is the share of the frame left after zooming; keep it visible at extreme zoom.
       const w = Math.max(0.06, Math.min(1, 1 / currentZoomValue()));
       const left = (1 - w) / 2 * (1 + (enabled ? panX : 0));
@@ -884,8 +929,8 @@
       const hint = getElById('panHint');
       if (hint) {
         hint.textContent = !panSupported() ? "This lens can't pan."
-          : !enabled ? 'Zoom in, then drag the box to aim the view.'
-          : 'Drag the box (or use the arrow keys) to aim the view.';
+          : !enabled ? 'Zoom in, then drag the box or use the arrows to aim the view.'
+          : 'Drag the box, or tap or hold an arrow, to aim the view.';
       }
     }
 
@@ -920,6 +965,42 @@
       setPan((cx - 0.5) / reach, (cy - 0.5) / reach, false);
     }
 
+    // One arrow press moves the view by this share of its travel either side of centre.
+    const PAN_NUDGE_STEP = 0.05;
+    let panNudgeTimer = null;
+
+    // Returns false when panning is off or the view is already against that edge.
+    function nudgePan(dx, dy) {
+      if (!panEnabled()) return false;
+      const x = Math.max(-1, Math.min(1, panX + dx * PAN_NUDGE_STEP));
+      const y = Math.max(-1, Math.min(1, panY + dy * PAN_NUDGE_STEP));
+      if (x === panX && y === panY) return false;
+      setPan(x, y, false);
+      return true;
+    }
+
+    function stopPanNudge() {
+      if (!panNudgeTimer) return;
+      clearTimeout(panNudgeTimer);
+      panNudgeTimer = null;
+      sendPan(true); // make sure the final position lands
+    }
+
+    // The pad takes the streamed picture's shape, so after a 90° rotation it turns portrait
+    // along with the stream. Pan directions are already in the viewer's frame (the server maps
+    // them onto the sensor), so only the outline needs to change.
+    let panPadShape = '';
+    function updatePanPadShape(w, h) {
+      if (!w || !h) return;
+      const shape = `${w} / ${h}`;
+      if (shape === panPadShape) return;
+      panPadShape = shape;
+      const pad = getElById('panPad');
+      if (!pad) return;
+      pad.style.aspectRatio = shape;
+      pad.classList.toggle('portrait', h > w);
+    }
+
     (function initPanPad() {
       const pad = getElById('panPad');
       if (!pad) return;
@@ -940,15 +1021,28 @@
       };
       pad.addEventListener('pointerup', endDrag);
       pad.addEventListener('pointercancel', endDrag);
-      pad.addEventListener('keydown', (ev) => {
-        if (!panEnabled()) return;
-        const step = ev.shiftKey ? 0.25 : 0.1;
-        const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
-        const m = moves[ev.key];
-        if (!m) return;
-        ev.preventDefault();
-        setPan(panX + m[0], panY + m[1], false);
+      document.querySelectorAll('[data-pan-nudge]').forEach((btn) => {
+        const [dx, dy] = btn.dataset.panNudge.split(',').map(Number);
+        btn.addEventListener('pointerdown', (ev) => {
+          if (ev.button !== 0 || btn.disabled) return;
+          ev.preventDefault();
+          stopPanNudge();
+          if (!nudgePan(dx, dy)) return;
+          // Holding the button keeps moving after a short pause, like a held key.
+          const repeat = () => {
+            if (nudgePan(dx, dy)) panNudgeTimer = setTimeout(repeat, 90);
+            else stopPanNudge();
+          };
+          panNudgeTimer = setTimeout(repeat, 400);
+        });
+        btn.addEventListener('pointerup', stopPanNudge);
+        btn.addEventListener('pointerleave', stopPanNudge);
+        btn.addEventListener('pointercancel', stopPanNudge);
+        // Enter/Space on a focused arrow fires a click with no pointer (detail 0): one step.
+        btn.addEventListener('click', (ev) => { if (ev.detail === 0) nudgePan(dx, dy); });
       });
+      window.addEventListener('pointerup', stopPanNudge);
+      window.addEventListener('blur', stopPanNudge);
       getElById('panCentre')?.addEventListener('click', () => setPan(0, 0, true));
       // The box shrinks and grows with the zoom slider.
       getElById('zoom')?.addEventListener('input', renderPanPad);
@@ -1091,6 +1185,7 @@
               ctx.drawImage(candidate.bmp, dx, dy, dw, dh);
               lastDrawn = candidate.bmp;
               setStreamResolution(iw, ih);
+              updatePanPadShape(iw, ih);
               hideStreamLoading();
             }
             requestAnimationFrame(drawLoop);
@@ -1224,6 +1319,9 @@
         output: (frame) => {
           try {
             const fw = frame.displayWidth, fh = frame.displayHeight;
+            // fw x fh already includes the server's 90° rotation step, which is also what
+            // pan directions follow; the residual tilt below is preview-only.
+            updatePanPadShape(fw, fh);
             // The server bakes the rotate= control into the raw stream aligned to the nearest
             // 90° (H.264 rotation is quantized; arbitrary angles are not resampled). Rotate the
             // canvas only by the small residual so the preview tracks the slider exactly — the
