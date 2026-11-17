@@ -103,9 +103,13 @@ internal class RtspServer(
         private const val PUBLIC_METHODS = "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
         private const val SESSION_TIMEOUT_S = 60
         private const val MAX_CONNECTIONS = 20
-        // Same limits as the HTTP server's streaming clients.
-        private const val MAX_SESSIONS = 3
-        private const val MAX_AUTHENTICATED_SESSIONS = 10
+        /**
+         * Concurrent RTSP sessions, with or without login. Every session shares the one encoder,
+         * so extra sessions cost network bandwidth, not camera work: each one is a full copy of
+         * the stream on Wi-Fi. Home Assistant alone opens several (go2rtc, recording). Over the
+         * cap, DESCRIBE is refused so clients back off instead of redialing in a tight loop.
+         */
+        private const val MAX_SESSIONS = 10
         /**
          * How long DESCRIBE waits for the encoder's SPS/PPS when the camera was idle. VLC gives
          * OPTIONS + DESCRIBE 5 s in total (its ipv4-timeout) and reports a connection failure after
@@ -378,6 +382,8 @@ internal class RtspServer(
     private inner class Connection(private val socket: Socket) {
         val address: InetAddress = socket.inetAddress
         val clientIp: String = address.hostAddress ?: "unknown"
+        /** IP plus the player's User-Agent once known, so log lines show which program connected. */
+        private var clientLabel = clientIp
         private val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
         private val writeLock = Any()
         private val closed = AtomicBoolean(false)
@@ -453,6 +459,9 @@ internal class RtspServer(
         /** Handles one request; false closes the connection. */
         private fun handle(request: RtspRequest): Boolean {
             val cseq = request.cseq
+            if (clientLabel == clientIp) {
+                request.header("user-agent")?.take(60)?.let { clientLabel = "$clientIp ($it)" }
+            }
             if (isRateLimited(clientIp)) {
                 respond(cseq, "403 Forbidden")
                 host.log("SECURITY: Refused RTSP request from blocked IP $clientIp")
@@ -551,6 +560,9 @@ internal class RtspServer(
         private fun describe(request: RtspRequest): Boolean {
             val cseq = request.cseq
             if (!host.isStreamingEnabled()) return respondStreamingDisabled(cseq)
+            // Refuse here rather than at SETUP: a client whose DESCRIBE fails backs off before
+            // retrying, while go2rtc treats a refused SETUP as a fresh start and redials at once.
+            if (sessionsFull()) return refuseSession(cseq)
             if (session == null) stream = RtspStream.of(request.uri)
             claimVideo()
             val params = awaitParameterSets(stream)
@@ -562,6 +574,16 @@ internal class RtspServer(
                 listOf("Content-Base" to base, "Content-Type" to "application/sdp"),
                 sdp.toByteArray(StandardCharsets.UTF_8)
             )
+            return true
+        }
+
+        /** True when this connection has no session yet and every session slot is taken. */
+        private fun sessionsFull(): Boolean =
+            session == null && connections.count { it.session != null } >= MAX_SESSIONS
+
+        private fun refuseSession(cseq: String?): Boolean {
+            respond(cseq, "503 Service Unavailable")
+            host.log("RTSP session limit reached, refusing $clientLabel")
             return true
         }
 
@@ -606,12 +628,7 @@ internal class RtspServer(
                 return true
             }
             if (current == null) {
-                val limit = if (credentials == RtspCredentials.Disabled) MAX_SESSIONS else MAX_AUTHENTICATED_SESSIONS
-                if (connections.count { it.session != null } >= limit) {
-                    respond(cseq, "503 Service Unavailable")
-                    host.log("RTSP session limit reached, refusing $clientIp")
-                    return true
-                }
+                if (sessionsFull()) return refuseSession(cseq)
                 stream = RtspStream.of(request.uri)
                 current = Session(randomHex(8).uppercase(Locale.US), this, stream)
                 session = current
@@ -648,7 +665,7 @@ internal class RtspServer(
             current.startPlaying()
             if (current.video != null) host.requestKeyFrame(current.stream) else releaseVideo()
             updateAudioDemand()
-            host.log("RTSP client $clientIp playing (${current.summary()})")
+            host.log("RTSP client $clientLabel playing (${current.summary()})")
             return true
         }
 
@@ -839,6 +856,7 @@ internal class RtspServer(
         fun rtpInfo(): String = listOfNotNull(video, audio).joinToString(",") { "url=${it.controlUrl};seq=${it.rtp.sequence}" }
 
         fun summary(): String = listOfNotNull(
+            "${stream.name.lowercase(Locale.US)} stream",
             video?.let { "video over ${if (it.udp != null) "UDP" else "TCP"}" },
             audio?.let { "audio over ${if (it.udp != null) "UDP" else "TCP"}" }
         ).joinToString(", ")
