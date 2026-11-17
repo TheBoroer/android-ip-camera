@@ -2,16 +2,18 @@ package com.github.digitallyrefined.androidipcamera.activities
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.documentfile.provider.DocumentFile
 import androidx.preference.EditTextPreference
 import androidx.preference.Preference
+import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.PreferenceManager
 import com.github.digitallyrefined.androidipcamera.BootReceiver
@@ -20,6 +22,7 @@ import com.github.digitallyrefined.androidipcamera.StreamingService
 import com.github.digitallyrefined.androidipcamera.helpers.InputValidator
 import com.github.digitallyrefined.androidipcamera.helpers.ListenInterface
 import com.github.digitallyrefined.androidipcamera.helpers.RecordingsHelper
+import com.github.digitallyrefined.androidipcamera.helpers.RelayAssociation
 import com.github.digitallyrefined.androidipcamera.helpers.RtspServer
 import com.github.digitallyrefined.androidipcamera.helpers.SecureStorage
 import com.github.digitallyrefined.androidipcamera.helpers.TlsHelper
@@ -40,10 +43,42 @@ class SettingsActivity : AppCompatActivity() {
             private const val PICK_RECORDING_FOLDER = 2
             private const val PREF_ONVIF_NAME = "onvif_name"
             private const val PREF_ONVIF_PORT = "onvif_port"
+            // Longer than the service's worst-case delete retry window, so a
+            // crashed service cannot leave the relay section disabled forever.
+            private const val RELAY_DELETING_TIMEOUT_MS = 120_000L
         }
+
+        // The relay client clears the association from the service when the
+        // relay rejects the camera. Refresh this screen immediately so the
+        // pairing row and disconnect button reflect that change.
+        private val relayPreferenceListener =
+            SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "relay_connected" ||
+                    key == "relay_status" ||
+                    key == "relay_deleting"
+                ) {
+                    refreshRelayPreferences()
+                }
+            }
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.preferences, rootKey)
+
+            // After boot the camera only works once the app has been opened (Android 11+), and
+            // Android 14+ won't start the camera service from the background at all. The app opens
+            // itself when it holds "Display over other apps"; otherwise a notification asks the
+            // user to. Only warn while the option is enabled and that permission is missing.
+            findPreference<androidx.preference.CheckBoxPreference>("start_on_boot")?.apply {
+                summaryProvider = Preference.SummaryProvider<androidx.preference.CheckBoxPreference> {
+                    if (it.isChecked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        !BootReceiver.canOpenFromBackground(requireContext())
+                    ) {
+                        "⚠️ \"Display over other apps\" is off, so after a restart a notification asks you to open the app before streaming can start."
+                    } else {
+                        "Start streaming after a restart. Allow \"Display over other apps\" so the app can open itself"
+                    }
+                }
+            }
 
             // Set up certificate selection preference
             findPreference<Preference>("certificate_path")?.apply {
@@ -132,7 +167,10 @@ class SettingsActivity : AppCompatActivity() {
             // Configure username (optional - defaults available)
             findPreference<EditTextPreference>("username")?.apply {
                 // Load current value from secure storage
-                text = secureStorage.getSecureString(SecureStorage.KEY_USERNAME, "")
+                val currentUsername =
+                    secureStorage.getSecureString(SecureStorage.KEY_USERNAME, "") ?: ""
+                text = currentUsername
+                summary = if (currentUsername.isBlank()) "Not set" else currentUsername
 
                 setOnPreferenceChangeListener { _, newValue ->
                     val username = newValue.toString()
@@ -144,6 +182,7 @@ class SettingsActivity : AppCompatActivity() {
                     }
                     // Store securely (empty string means use default)
                     secureStorage.putSecureString(SecureStorage.KEY_USERNAME, username)
+                    summary = if (username.isBlank()) "Not set" else username
                     // Restart server when username changes
                     restartStreamingServer()
                     true
@@ -152,6 +191,15 @@ class SettingsActivity : AppCompatActivity() {
 
             // Configure password (optional - defaults available)
             findPreference<EditTextPreference>("password")?.apply {
+                // Never reveal the stored password, only whether one is set.
+                summary = if (
+                    (secureStorage.getSecureString(SecureStorage.KEY_PASSWORD, "") ?: "").isEmpty()
+                ) {
+                    "Not set"
+                } else {
+                    "***"
+                }
+
                 // Do not show the existing password when editing
                 setOnBindEditTextListener { editText ->
                     editText.text = null
@@ -177,6 +225,7 @@ class SettingsActivity : AppCompatActivity() {
 
                     // Store securely only; do not persist plaintext in SharedPreferences
                     secureStorage.putSecureString(SecureStorage.KEY_PASSWORD, password)
+                    summary = "***"
                     // Restart server when password changes
                     restartStreamingServer()
                     // Returning false prevents EditTextPreference from saving the plaintext
@@ -234,18 +283,6 @@ class SettingsActivity : AppCompatActivity() {
                     true
                 }
             }
-
-            // Sub stream (/live/sub): applied the next time a viewer connects to it
-            findPreference<androidx.preference.ListPreference>(RtspServer.PREF_SUB_SIZE)?.summaryProvider =
-                Preference.SummaryProvider<androidx.preference.ListPreference> {
-                    "${it.entry}. Smaller stream at ${if (TlsHelper.isEnabled(requireContext())) "rtsps" else "rtsp"}://[ip_address]:[port]${RtspServer.SUB_PATH} for slow connections such as 4G"
-                }
-            findPreference<androidx.preference.ListPreference>(RtspServer.PREF_SUB_FPS)?.summaryProvider =
-                androidx.preference.ListPreference.SimpleSummaryProvider.getInstance()
-            findPreference<androidx.preference.ListPreference>(RtspServer.PREF_SUB_BITRATE)?.summaryProvider =
-                Preference.SummaryProvider<androidx.preference.ListPreference> {
-                    "${it.entry} video. Keep it to about half the viewer's connection speed so dips don't stall it"
-                }
 
             // Optional RTSP/ONVIF server: shares the camera, encoder and credentials with the HTTP
             // server. ONVIF is part of this switch.
@@ -420,7 +457,7 @@ class SettingsActivity : AppCompatActivity() {
                         .apply()
                     findPreference<Preference>("recording_storage_uri")?.summary = recordingStorageSummary()
                     Toast.makeText(requireContext(),
-                        "Recordings will be saved to Movies/AndroidIPCamera",
+                        "Recordings will be saved to ${RecordingsHelper.DEFAULT_RELATIVE_PATH}",
                         Toast.LENGTH_SHORT).show()
                     true
                 }
@@ -468,6 +505,107 @@ class SettingsActivity : AppCompatActivity() {
                 }
             }
 
+            // Relay association is created from the relay web page (custom intent link).
+            // Disconnecting forgets the token and stops the outbound WebSocket.
+            findPreference<Preference>("relay_disconnect")?.setOnPreferenceClickListener {
+                AlertDialog.Builder(requireContext())
+                    .setTitle("Disconnect from relay?")
+                    .setMessage("The camera will stop reconnecting and will be removed from the relay. You can pair it again from the relay web page.")
+                    .setPositiveButton("Disconnect") { _, _ ->
+                        requireContext().startService(
+                            Intent(requireContext(), StreamingService::class.java).apply {
+                                action = StreamingService.ACTION_DISCONNECT_RELAY
+                            }
+                        )
+                        Toast.makeText(
+                            requireContext(),
+                            "Removing camera from relay…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                true
+            }
+            refreshRelayPreferences()
+        }
+
+        override fun onResume() {
+            super.onResume()
+            refreshRelayPreferences()
+            PreferenceManager.getDefaultSharedPreferences(requireContext())
+                .registerOnSharedPreferenceChangeListener(relayPreferenceListener)
+        }
+
+        override fun onPause() {
+            PreferenceManager.getDefaultSharedPreferences(requireContext())
+                .unregisterOnSharedPreferenceChangeListener(relayPreferenceListener)
+            super.onPause()
+        }
+
+        private fun isRelayDeleting(prefs: SharedPreferences): Boolean {
+            if (!prefs.getBoolean("relay_deleting", false)) return false
+            val since = prefs.getLong("relay_deleting_since", 0L)
+            val active = since > 0L &&
+                System.currentTimeMillis() - since < RELAY_DELETING_TIMEOUT_MS
+            if (!active) {
+                // The service died or was killed before it could clear the flag.
+                prefs.edit()
+                    .putBoolean("relay_deleting", false)
+                    .remove("relay_deleting_since")
+                    .apply()
+            }
+            return active
+        }
+
+        private fun refreshRelayPreferences() {
+            val context = context ?: return
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            val deleting = isRelayDeleting(prefs)
+            val credentials = if (deleting) null else RelayAssociation.load(context)
+            val connected = prefs.getBoolean("relay_connected", false)
+            val status = prefs.getString("relay_status", null)
+
+            val relayPreference = findPreference<Preference>("relay_server")
+            val disconnectPreference = findPreference<Preference>("relay_disconnect")
+            val relayCategory = findPreference<PreferenceCategory>("relay_category")
+
+            // Disable the whole relay section while the remote delete is in
+            // flight so the user cannot start another operation.
+            relayCategory?.isEnabled = !deleting
+            relayPreference?.isEnabled = !deleting
+            disconnectPreference?.isEnabled = !deleting
+
+            if (deleting) {
+                relayPreference?.summary = "Removing this camera from the relay…"
+                relayPreference?.setOnPreferenceClickListener(null)
+                relayPreference?.isSelectable = false
+                disconnectPreference?.isVisible = true
+                return
+            }
+
+            // Show the relay URL and connection status in a single preference,
+            // with the status on its own line beneath the URL. Without an
+            // association, the row links to the relay page to start pairing.
+            if (credentials == null) {
+                relayPreference?.summary =
+                    "Not set. Tap to setup or scan the QR code on the relay page"
+                relayPreference?.isSelectable = true
+                relayPreference?.setOnPreferenceClickListener {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RelayAssociation.FALLBACK_SERVER_URL)))
+                    true
+                }
+            } else {
+                val connectionStatus = if (connected) {
+                    status ?: "Connected"
+                } else {
+                    status ?: "Connecting…"
+                }
+                relayPreference?.summary = "${credentials.serverUrl}\n$connectionStatus"
+                relayPreference?.setOnPreferenceClickListener(null)
+                relayPreference?.isSelectable = false
+            }
+            disconnectPreference?.isVisible = credentials != null
         }
 
         override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -583,8 +721,7 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         private fun setRtspOptionsVisible(visible: Boolean) {
-            listOf(RtspServer.PREF_PORT, RtspServer.PREF_AUDIO, RtspServer.PREF_SUB_SIZE, RtspServer.PREF_SUB_FPS,
-                RtspServer.PREF_SUB_BITRATE)
+            listOf(RtspServer.PREF_PORT)
                 .forEach { findPreference<Preference>(it)?.isVisible = visible }
         }
 

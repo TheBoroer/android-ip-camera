@@ -11,35 +11,16 @@
         <EditTextPreference
             android:key="username"
             android:title="Username"
+            android:summary="Not set"
             android:defaultValue=""
             android:singleLine="true" />
         <EditTextPreference
             android:key="password"
             android:title="Password"
+            android:summary="Not set"
             android:defaultValue=""
             android:inputType="textPassword"
             android:singleLine="true" />
-    </PreferenceCategory>
-
-    <PreferenceCategory
-        android:title="Startup">
-        <CheckBoxPreference
-            android:key="start_on_boot"
-            android:title="Start on Boot"
-            android:summary="Start the camera server and open the app after the device restarts (needs &quot;Display over other apps&quot;)"
-            android:defaultValue="false" />
-        <EditTextPreference
-            android:key="server_port"
-            android:title="Streaming Port"
-            android:summary="Port for the streaming server (default: 4444)"
-            android:defaultValue="4444"
-            android:inputType="number"
-            android:singleLine="true" />
-        <ListPreference
-            android:key="listen_interface"
-            android:title="Listen Interface"
-            android:summary="Interface all servers listen on (default: all interfaces)"
-            android:defaultValue="0.0.0.0" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="RTSP / ONVIF">
@@ -54,29 +35,6 @@
             android:defaultValue="8554"
             android:inputType="number"
             android:singleLine="true" />
-        <CheckBoxPreference
-            android:key="rtsp_audio"
-            android:title="Include Audio"
-            android:summary="Add the microphone to the RTSP stream as an AAC audio track (requires the microphone permission)"
-            android:defaultValue="true" />
-        <ListPreference
-            android:key="rtsp_sub_size"
-            android:title="Sub Stream Resolution"
-            android:defaultValue="360"
-            android:entries="@array/rtsp_sub_size_entries"
-            android:entryValues="@array/rtsp_sub_size_values" />
-        <ListPreference
-            android:key="rtsp_sub_fps"
-            android:title="Sub Stream Frame Rate"
-            android:defaultValue="15"
-            android:entries="@array/rtsp_sub_fps_entries"
-            android:entryValues="@array/rtsp_sub_fps_values" />
-        <ListPreference
-            android:key="rtsp_sub_bitrate"
-            android:title="Sub Stream Bitrate"
-            android:defaultValue="500"
-            android:entries="@array/rtsp_sub_bitrate_entries"
-            android:entryValues="@array/rtsp_sub_bitrate_values" />
         <EditTextPreference
             android:key="onvif_name"
             android:title="ONVIF Camera Name"
@@ -92,6 +50,21 @@
             android:singleLine="true" />
     </PreferenceCategory>
 
+    <PreferenceCategory
+        android:key="relay_category"
+        android:title="Remote Access (Relay)"
+        android:persistent="false">
+        <Preference
+            android:key="relay_server"
+            android:title="Relay Server"
+            android:persistent="false" />
+        <Preference
+            android:key="relay_disconnect"
+            android:title="Disconnect from Relay"
+            android:summary="Forget this relay association and stop the outbound connection"
+            android:persistent="false" />
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="Recording">
         <Preference
             android:key="recording_storage_uri"
@@ -103,6 +76,27 @@
             android:title="Reset to Default Location"
             android:summary="Save recordings back to Movies/AndroidIPCamera"
             android:persistent="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:title="Startup">
+        <EditTextPreference
+            android:key="server_port"
+            android:title="Streaming Port"
+            android:summary="Port for the streaming server (default: 4444)"
+            android:defaultValue="4444"
+            android:inputType="number"
+            android:singleLine="true" />
+        <ListPreference
+            android:key="listen_interface"
+            android:title="Listen Interface"
+            android:summary="Interface all servers listen on (default: all interfaces)"
+            android:defaultValue="0.0.0.0" />
+        <CheckBoxPreference
+            android:key="start_on_boot"
+            android:title="Start on Boot"
+            android:summary="Start streaming after a restart. Allow &quot;Display over other apps&quot; so the app can open itself; otherwise a notification asks you to open it"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <PreferenceCategory android:title="Certificate Settings">

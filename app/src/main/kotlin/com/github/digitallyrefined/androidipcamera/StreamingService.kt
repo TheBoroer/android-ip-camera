@@ -22,6 +22,7 @@ import android.view.Surface
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import android.util.Size
 import android.widget.Toast
@@ -74,6 +75,8 @@ class StreamingService : LifecycleService() {
     // Streaming encoders (initialized when server is created)
     private var h264StreamingEncoder: H264StreamingEncoder? = null
     private var mjpegStreamingEncoder: MjpegStreamingEncoder? = null
+    /** Outbound relay connection to the public server, when this camera is associated. */
+    @Volatile private var relayClient: RelayClient? = null
     private val encoders: List<StreamingEncoder>
         get() = listOfNotNull(h264StreamingEncoder, mjpegStreamingEncoder)
 
@@ -109,11 +112,32 @@ class StreamingService : LifecycleService() {
      *  session-bound torch, a setTorchMode torch survives process death. */
     @Volatile private var deviceTorchOn = false
     @Volatile private var localRecorder: LocalRecorder? = null
+    /** Serializes manual and motion-triggered recording start/stop transitions. */
+    private val recordingLock = Any()
+    /** Pending auto-stop for a motion-triggered recording (cancelled when motion resumes). */
+    @Volatile private var motionStopJob: kotlinx.coroutines.Job? = null
     /** Smaller encoder feeding the RTSP sub stream (/live/sub) while it has viewers. */
     @Volatile private var subEncoder: H264HardwareEncoder? = null
 
+    /**
+     * Keeps the CPU awake while a viewer is connected. Without it the device enters deep sleep
+     * shortly after the screen turns off, the camera stops delivering frames, and WebRTC viewers
+     * freeze until the phone is unlocked again.
+     */
+    private var streamingWakeLock: PowerManager.WakeLock? = null
+
     @Volatile private var frontFacing = false             // false = back camera (read across threads)
     @Volatile private var selectedCameraId: String? = null
+
+    /**
+     * True once the foreground service was started with the camera/microphone types. Android 14+
+     * refuses those types when the service is started from the background, so the regular
+     * foreground notification may be running without camera/microphone access until an activity
+     * brings the app back to the foreground.
+     */
+    @Volatile private var whileInUseForegroundAllowed = false
+    /** True once any foreground notification was successfully posted (with or without types). */
+    @Volatile private var foregroundNotificationStarted = false
 
     private var currentSurfaceProvider: Preview.SurfaceProvider? = null
 
@@ -184,6 +208,7 @@ class StreamingService : LifecycleService() {
         const val ACTION_RESTART_NOTIFICATION = "com.github.digitallyrefined.androidipcamera.RESTART_NOTIFICATION"
         const val ACTION_RESTART_SERVER = "com.github.digitallyrefined.androidipcamera.RESTART_SERVER"
         const val ACTION_START_SERVER = "com.github.digitallyrefined.androidipcamera.START_SERVER"
+        const val ACTION_DISCONNECT_RELAY = "com.github.digitallyrefined.androidipcamera.DISCONNECT_RELAY"
 
         /**
          * Turns a pan in viewer directions (+x right, +y down on the streamed picture) into the
@@ -204,23 +229,34 @@ class StreamingService : LifecycleService() {
 
     inner class LocalBinder : Binder() { fun getService(): StreamingService = this@StreamingService }
 
-    override fun onBind(intent: Intent): IBinder { super.onBind(intent); return binder }
+    override fun onBind(intent: Intent): IBinder {
+        super.onBind(intent)
+        // Binding means an activity is coming to the foreground; retry the restricted FGS types
+        // in case the service was restarted in the background.
+        ensureForegroundTypes()
+        return binder
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundNotificationStarted) return START_NOT_STICKY
         when (intent?.action) {
             ACTION_STOP_SERVICE -> { handleStopService(); return START_NOT_STICKY }
-            ACTION_RESTART_NOTIFICATION -> startForegroundService()
-            ACTION_RESTART_SERVER -> restartServer()
+            ACTION_RESTART_NOTIFICATION ->
+                if (!startForegroundService()) { stopSelf(); return START_NOT_STICKY }
+            ACTION_RESTART_SERVER -> if (ensureForegroundTypes()) restartServer()
+            ACTION_DISCONNECT_RELAY -> { disconnectRelay(); return START_STICKY }
             // Cold start with no activity bound (e.g. from BootReceiver): the activity normally
             // calls startStreamingServer() after binding, so start it here instead.
-            ACTION_START_SERVER -> startStreamingServer()
+            ACTION_START_SERVER -> if (whileInUseForegroundAllowed) startStreamingServer()
         }
         // A null intent means the system re-created this START_STICKY service after killing the
         // process. Nothing starts the server in that path — no activity binds, and onCreate() only
         // posts the notification — so the service comes back looking healthy (foreground
         // notification, camera available) with nothing listening on the port. startStreamingServer()
         // early-returns when the socket is already open, so this is safe to reach on any path.
-        if (intent == null) startStreamingServer()
+        // Without camera/microphone access the server would not be able to serve video, so wait
+        // until an activity brings the app to the foreground.
+        if (intent == null && whileInUseForegroundAllowed) startStreamingServer()
         return super.onStartCommand(intent, flags, startId)
     }
 
@@ -243,7 +279,11 @@ class StreamingService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundService()
+        if (!startForegroundService()) {
+            Log.e(TAG, "Unable to start the foreground service; stopping")
+            stopSelf()
+            return
+        }
         val prefs = PreferenceManager.getDefaultSharedPreferences(this)
         val savedCameraId = prefs.getString(PREF_CAMERA_ID, null)
         if (savedCameraId != null) {
@@ -294,23 +334,106 @@ class StreamingService : LifecycleService() {
         rtspServer?.let { server -> Thread { server.stop() }.start() }
         motionMonitor?.detector?.reset()
         stopOnvif()
+        relayClient?.stop()
+        relayClient = null
+        releaseStreamingWakeLock()
         lifecycleScope.launch(Dispatchers.IO) { streamingServerHelper?.stopStreamingServer() }
     }
 
-    private fun startForegroundService() {
+    /**
+     * Starts (or updates) the foreground notification with camera/microphone access.
+     *
+     * Returns true when any foreground notification was posted. If Android rejects the
+     * camera/microphone types because the service was started in the background, a notification
+     * without those types is posted instead so the process does not crash; the types are retried
+     * by [ensureForegroundTypes] once an activity brings the app to the foreground.
+     */
+    private fun startForegroundService(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(NotificationChannel(CHANNEL_ID, "Streaming Service", NotificationManager.IMPORTANCE_LOW))
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildForegroundNotification(cameraActive = true),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+                markForegroundStarted(whileInUseAllowed = true)
+                return true
+            } catch (e: SecurityException) {
+                // Expected after a background start (boot, START_STICKY restart): camera and
+                // microphone are while-in-use permissions and cannot be claimed from the background.
+                Log.w(TAG, "Camera/microphone foreground service not allowed in the background", e)
+                whileInUseForegroundAllowed = false
+                return try {
+                    // Passing NONE explicitly is required: the two-argument startForeground() uses
+                    // the manifest types and would be rejected again.
+                    startForeground(
+                        NOTIFICATION_ID,
+                        buildForegroundNotification(cameraActive = false),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+                    )
+                    markForegroundStarted(whileInUseAllowed = false)
+                    true
+                } catch (fallback: Exception) {
+                    Log.e(TAG, "Unable to start the foreground service", fallback)
+                    foregroundNotificationStarted = false
+                    false
+                }
+            }
+        }
+        startForeground(NOTIFICATION_ID, buildForegroundNotification(cameraActive = true))
+        markForegroundStarted(whileInUseAllowed = true)
+        return true
+    }
+
+    private fun markForegroundStarted(whileInUseAllowed: Boolean) {
+        whileInUseForegroundAllowed = whileInUseAllowed
+        foregroundNotificationStarted = true
+        // The service notification supersedes the "tap to start" prompt posted after boot.
+        try { BootReceiver.cancelStartNotification(this) } catch (_: Exception) {}
+    }
+
+    /**
+     * Retries the camera/microphone foreground service types. Safe to call repeatedly; only
+     * startForeground() with the real types is attempted while the app is in the foreground.
+     */
+    fun ensureForegroundTypes(): Boolean {
+        if (whileInUseForegroundAllowed) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            whileInUseForegroundAllowed = true
+            return true
+        }
+        return try {
+            startForeground(
+                NOTIFICATION_ID,
+                buildForegroundNotification(cameraActive = true),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+            markForegroundStarted(whileInUseAllowed = true)
+            Log.i(TAG, "Foreground service promoted to camera/microphone types")
+            true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Still not allowed to use camera/microphone in a foreground service", e)
+            false
+        }
+    }
+
+    private fun buildForegroundNotification(cameraActive: Boolean): Notification {
         val contentPI = PendingIntent.getActivity(this, 0,
-            Intent(this, com.github.digitallyrefined.androidipcamera.activities.MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            Intent(this, com.github.digitallyrefined.androidipcamera.activities.MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stopPI = PendingIntent.getService(this, 1,
-            Intent(this, StreamingService::class.java).setAction(ACTION_STOP_SERVICE), PendingIntent.FLAG_IMMUTABLE)
+            Intent(this, StreamingService::class.java).setAction(ACTION_STOP_SERVICE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val restartPI = PendingIntent.getService(this, 2,
-            Intent(this, StreamingService::class.java).setAction(ACTION_RESTART_NOTIFICATION), PendingIntent.FLAG_IMMUTABLE)
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Android IP Camera Streaming")
-            .setContentText("Camera server is running in background")
+            Intent(this, StreamingService::class.java).setAction(ACTION_RESTART_NOTIFICATION),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(if (cameraActive) "Android IP Camera Streaming" else "Android IP Camera")
+            .setContentText(if (cameraActive) "Camera server is running in background" else "Tap to start streaming")
             .setSmallIcon(R.drawable.ic_notification)
             .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher))
             .setContentIntent(contentPI)
@@ -318,9 +441,6 @@ class StreamingService : LifecycleService() {
             .setDeleteIntent(restartPI)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        else startForeground(NOTIFICATION_ID, notification)
     }
 
     // MainActivity attaches PreviewView here; camera restarts when a surface is set while streaming.
@@ -435,6 +555,95 @@ class StreamingService : LifecycleService() {
         } catch (e: Exception) { Log.e(TAG, "start server: ${e.message}") }
     }
 
+    // ---------------- relay association ----------------
+
+    val isRelayAssociated: Boolean get() = RelayAssociation.load(this) != null
+    val isRelayConnected: Boolean get() = relayClient?.isConnected == true
+
+    /**
+     * Exchange a one-time pairing code for a device token, then bring the outbound
+     * connection up. Called from the activity when an androidipcamera://associate
+     * intent is opened.
+     */
+    fun associateRelay(serverUrl: String, code: String, onResult: (success: Boolean, message: String) -> Unit) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val credentials = RelayAssociation.associate(this@StreamingService, serverUrl, code)
+                val relay = relayClient
+                if (relay != null) {
+                    relay.restartAfterAssociation()
+                } else {
+                    // The HTTP server has not been initialized yet; starting it also creates
+                    // the relay client, which reads the credentials we just stored.
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { startStreamingServer() }
+                }
+                Log.i(TAG, "Associated relay: ${credentials.deviceId} @ ${credentials.serverUrl}")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onResult(true, "Associated with ${credentials.serverUrl}")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "relay associate failed: ${e.message}")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onResult(false, e.message ?: "Association failed")
+                }
+            }
+        }
+    }
+
+    /**
+     * Forget the relay association, stop the outbound connection, and remove
+     * this camera from the relay's database. Everything that can block (secure
+     * storage, socket shutdown, HTTP delete) runs on the IO dispatcher so the
+     * Settings UI stays responsive. The relay section is disabled through the
+     * relay_deleting preference until the remote delete finishes.
+     */
+    fun disconnectRelay() {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        prefs.edit()
+            .putBoolean("relay_deleting", true)
+            .putLong("relay_deleting_since", System.currentTimeMillis())
+            .apply()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val credentials = RelayAssociation.load(this@StreamingService)
+                val relay = relayClient
+                if (relay != null) {
+                    relay.disconnect()
+                } else {
+                    RelayAssociation.clear(this@StreamingService)
+                    prefs.edit()
+                        .putBoolean("relay_connected", false)
+                        .putString("relay_status", "Not associated")
+                        .putLong("relay_status_updated_at", System.currentTimeMillis())
+                        .apply()
+                }
+                if (credentials != null) {
+                    val removed = RelayAssociation.deleteRemote(credentials)
+                    if (removed) {
+                        Log.i(TAG, "Removed relay device ${credentials.deviceId}")
+                    } else {
+                        Log.w(TAG, "Could not remove relay device ${credentials.deviceId}")
+                    }
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "Relay disconnect failed: ${error.message}")
+            } finally {
+                // Whether the remote delete succeeded or exhausted its retries,
+                // the user asked to disconnect: always forget the association.
+                runCatching { RelayAssociation.clear(this@StreamingService) }
+                    .onFailure { Log.w(TAG, "Could not clear relay association: ${it.message}") }
+                prefs.edit()
+                    .putBoolean("relay_connected", false)
+                    .putString("relay_status", "Not associated")
+                    .putLong("relay_status_updated_at", System.currentTimeMillis())
+                    .putBoolean("relay_deleting", false)
+                    .remove("relay_deleting_since")
+                    .apply()
+            }
+        }
+    }
+
     private fun generateCertificateAndStart() {
         val pw = generateRandomPassword()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -471,6 +680,9 @@ class StreamingService : LifecycleService() {
             motionMonitor = MotionMonitor(this) { active ->
                 Log.i(TAG, "Motion ${if (active) "started" else "ended"}")
                 onvifServer?.setMotion(active)
+                // Report the start to the relay too, when the camera is associated.
+                if (active) relayClient?.sendMotion()
+                handleMotionRecording(active)
             }
             rtspServer = RtspServer(
                 AndroidRtspHost(
@@ -490,6 +702,25 @@ class StreamingService : LifecycleService() {
                 tls = { TlsHelper.serverConfig(this) }
             )
             h264StreamingEncoder?.rtspServer = rtspServer
+
+            val relay = RelayClient(
+                this,
+                onLog = { Log.i(TAG, "Relay: $it"); onLog?.invoke("Relay: $it") },
+                onStatusChanged = { connected, status ->
+                    Log.i(TAG, "Relay status: ${if (connected) "connected" else "disconnected"} - $status")
+                },
+                // A browser WebRTC viewer starts or stops the camera through the relay. The
+                // encoder taps the same frames, so the normal connected/disconnected paths apply.
+                onMediaActiveChanged = { active ->
+                    if (active) handleClientConnected() else handleClientDisconnected()
+                },
+                onKeyFrameRequest = {
+                    h264StreamingEncoder?.h264HardwareEncoder?.requestKeyFrame()
+                }
+            )
+            relayClient = relay
+            h264StreamingEncoder?.relayClient = relay
+            relay.start()
         }
         streamingServerHelper?.startStreamingServer()
         startRtspServerIfEnabled()
@@ -605,8 +836,25 @@ class StreamingService : LifecycleService() {
         return (0 until 6).joinToString(":") { String.format(Locale.US, "%02x", h[it]) }
     }
 
+    /** Keeps the CPU and camera pipeline running while a viewer is connected. */
+    private fun acquireStreamingWakeLock() {
+        val lock = streamingWakeLock ?: run {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "$packageName:streaming"
+            ).apply { setReferenceCounted(false) }.also { streamingWakeLock = it }
+        }
+        if (!lock.isHeld) lock.acquire()
+    }
+
+    private fun releaseStreamingWakeLock() {
+        streamingWakeLock?.let { if (it.isHeld) it.release() }
+    }
+
     /** A viewer (HTTP or RTSP) connected: make sure the camera runs in a configuration that serves it. */
     private fun handleClientConnected() {
+        acquireStreamingWakeLock()
         launchMain {
             onClientConnected?.invoke()
             // While recording, the camera is already running and feeding the encoder; a
@@ -700,6 +948,8 @@ class StreamingService : LifecycleService() {
                 return@launchMain
             }
             if (!hasActiveClients()) {
+                // No viewers left: the device may sleep again.
+                releaseStreamingWakeLock()
                 // Reload/idle: keep the LED lit across the session gap before the
                 // shed-restart tears the streaming camera down.
                 bridgeTorchAcrossIdle()
@@ -907,7 +1157,7 @@ class StreamingService : LifecycleService() {
             else -> if (isLegacy()) "camera1" else "camerax"
         }
 
-    /** Desired stream size from the resolution pref; "auto" → 1080p target (the device gives its best ≤ that). */
+    /** Desired stream size from the resolution pref; "auto" → preset target, otherwise the picked WxH. */
     private fun desiredSize(): Size {
         val caps = H264HardwareEncoder.caps()
         val prefs = PreferenceManager.getDefaultSharedPreferences(this)
@@ -920,12 +1170,22 @@ class StreamingService : LifecycleService() {
                 "low" -> Size(800, 600)
                 else -> Size(800, 600)
             }
-            return Size(minOf(target.width, caps.maxW), minOf(target.height, caps.maxH))
+            return fitToEncoderCaps(target.width, target.height, caps.maxW, caps.maxH)
         }
         val m = Regex("(\\d+)x(\\d+)").find(streamRes)
         val w = m?.groupValues?.get(1)?.toIntOrNull() ?: 1920
         val h = m?.groupValues?.get(2)?.toIntOrNull() ?: 1080
-        return Size(minOf(w, caps.maxW), minOf(h, caps.maxH))
+        // Keep the selected aspect ratio when the encoder cannot take the full size; capping
+        // width and height independently would turn e.g. 1080x1920 into a square frame.
+        return fitToEncoderCaps(w, h, caps.maxW, caps.maxH)
+    }
+
+    /** Scale [w]×[h] down to fit the encoder caps without changing its aspect ratio. */
+    private fun fitToEncoderCaps(w: Int, h: Int, maxW: Int, maxH: Int): Size {
+        if (w <= maxW && h <= maxH) return Size(w, h)
+        val scale = minOf(maxW.toDouble() / w, maxH.toDouble() / h)
+        fun even(v: Double) = ((v.toInt().coerceAtLeast(2)) / 2) * 2
+        return Size(even(w * scale), even(h * scale))
     }
 
     private suspend fun startCameraIfNeeded() { if (!captureRunning) startCamera(ifNeeded = true) }
@@ -1253,6 +1513,7 @@ class StreamingService : LifecycleService() {
         runningNeedsFrames = false
         runningWithEncoderSurface = false
         runningPreviewProvider = null
+        if (!hasActiveClients()) releaseStreamingWakeLock()
     }
 
     // ---------------- RTSP sub stream ----------------
@@ -1951,12 +2212,55 @@ class StreamingService : LifecycleService() {
                 }
             }
             "resolution" -> {
-                if (value in listOf("low", "medium", "high")) {
-                    prefs.edit().putString("camera_resolution", value).apply()
-                    debouncedStartCamera()
-                } else if (value == "auto" || value == "max" || Regex("\\d+x\\d+").matches(value)) {
-                    prefs.edit().putString("stream_res", if (value == "max") "auto" else value).apply()
-                    debouncedStartCamera()
+                when {
+                    value in listOf("low", "medium", "high") -> {
+                        // A preset only takes effect when no explicit size is selected, so clear
+                        // any saved WxH; otherwise desiredSize() would keep using the old size.
+                        prefs.edit()
+                            .putString("camera_resolution", value)
+                            .putString("stream_res", "auto")
+                            .apply()
+                        debouncedStartCamera()
+                    }
+                    value == "auto" || value == "max" -> {
+                        prefs.edit().putString("stream_res", "auto").apply()
+                        debouncedStartCamera()
+                    }
+                    else -> {
+                        val m = Regex("^(\\d+)x(\\d+)$").find(value) ?: return
+                        val w = m.groupValues[1].toIntOrNull()
+                        val h = m.groupValues[2].toIntOrNull()
+                        if (w == null || h == null || w <= 0 || h <= 0) return
+                        // Store the normalised size the stream will actually use, so /info.json
+                        // reports exactly what the user selected.
+                        prefs.edit().putString("stream_res", "${w}x${h}").apply()
+                        debouncedStartCamera()
+                    }
+                }
+            }
+            // RTSP sub stream and audio settings. The RTSP server reads them when a viewer
+            // connects, so a change applies to the next connection (as the old Settings screen did).
+            "rtsp_audio" -> {
+                if (value.equals("true", true) || value.equals("false", true)) {
+                    prefs.edit().putBoolean(RtspServer.PREF_AUDIO, value.toBoolean()).apply()
+                }
+            }
+            "rtsp_sub_size" -> {
+                val n = value.toIntOrNull()
+                if (n != null && n in listOf(240, 360, 480, 720)) {
+                    prefs.edit().putString(RtspServer.PREF_SUB_SIZE, n.toString()).apply()
+                }
+            }
+            "rtsp_sub_fps" -> {
+                val n = value.toIntOrNull()
+                if (n != null && n in listOf(10, 15, 20, 30)) {
+                    prefs.edit().putString(RtspServer.PREF_SUB_FPS, n.toString()).apply()
+                }
+            }
+            "rtsp_sub_bitrate" -> {
+                val n = value.toIntOrNull()
+                if (n != null && n in listOf(300, 500, 800, 1200, 2000)) {
+                    prefs.edit().putString(RtspServer.PREF_SUB_BITRATE, n.toString()).apply()
                 }
             }
             "rotate" -> {
@@ -2029,6 +2333,15 @@ class StreamingService : LifecycleService() {
                 }
                 prefs.edit().putBoolean(MotionMonitor.PREF_ENABLED, enabled).apply()
                 motionMonitor?.onSettingsChanged()
+                if (!enabled) {
+                    // Turning Record on Motion off also ends any motion clip immediately.
+                    motionStopJob?.cancel()
+                    motionStopJob = null
+                    val recorder = localRecorder
+                    if (recorder?.isRecording == true && recorder.trigger == LocalRecorder.Trigger.MOTION) {
+                        lifecycleScope.launch(Dispatchers.IO) { stopRecording() }
+                    }
+                }
                 launchMain {
                     if (enabled) {
                         if (captureRunning) debouncedStartCamera() else startCameraIfNeeded()
@@ -2044,6 +2357,10 @@ class StreamingService : LifecycleService() {
                 val sensitivity = value.toIntOrNull()?.coerceIn(1, 10) ?: return
                 prefs.edit().putString(MotionMonitor.PREF_SENSITIVITY, sensitivity.toString()).apply()
             }
+            MotionMonitor.PREF_STOP_DELAY -> {
+                val delay = value.toIntOrNull()?.coerceIn(0, MotionMonitor.MAX_STOP_DELAY) ?: return
+                prefs.edit().putString(MotionMonitor.PREF_STOP_DELAY, delay.toString()).apply()
+            }
         }
 
         // Delegate to encoders for codec-specific controls
@@ -2057,86 +2374,139 @@ class StreamingService : LifecycleService() {
 
     // ---------------- local recording ----------------
 
-    fun startRecording(): RecordingResponse {
-        if (localRecorder?.isRecording == true) return Triple(false, "409 Conflict",
-            """{"error":"already_recording","message":"Recording is already in progress","uri":"${localRecorder?.recordingLocation() ?: ""}"}"""
-        )
+    fun startRecording(trigger: LocalRecorder.Trigger = LocalRecorder.Trigger.MANUAL): RecordingResponse {
+        synchronized(recordingLock) {
+            if (localRecorder?.isRecording == true) return Triple(false, "409 Conflict",
+                """{"error":"already_recording","message":"Recording is already in progress","uri":"${localRecorder?.recordingLocation() ?: ""}"}"""
+            )
 
-        // Make the camera deliver frames and initialize the H.264 encoder even with no viewers
-        // connected; cleared once localRecorder takes over (or the start fails).
-        recordingNeeded = true
+            // Make the camera deliver frames and initialize the H.264 encoder even with no viewers
+            // connected; cleared once localRecorder takes over (or the start fails).
+            recordingNeeded = true
 
-        // Ensure camera and H.264 encoder are started on demand
-        if (!captureRunning || !hasActiveClients()) {
-            val latch = CountDownLatch(1)
-            launchMain {
-                startCamera(force = true)
-                latch.countDown()
+            // Ensure camera and H.264 encoder are started on demand. Motion detection counts as an
+            // active client, so checking hasActiveClients() alone would skip the restart needed to
+            // create the H.264 encoder for a motion-triggered recording.
+            var enc = h264StreamingEncoder?.h264HardwareEncoder
+            if (!captureRunning || enc == null) {
+                val latch = CountDownLatch(1)
+                launchMain {
+                    startCamera(force = true)
+                    latch.countDown()
+                }
+                try { latch.await(3, TimeUnit.SECONDS) } catch (_: Exception) {}
             }
-            try { latch.await(3, TimeUnit.SECONDS) } catch (_: Exception) {}
-        }
 
-        var enc = h264StreamingEncoder?.h264HardwareEncoder
-        var attempts = 0
-        while (enc == null && attempts < 20) {
-            try { Thread.sleep(100) } catch (_: Exception) {}
-            enc = h264StreamingEncoder?.h264HardwareEncoder
-            attempts++
-        }
+            var attempts = 0
+            while (enc == null && attempts < 100) {
+                try { Thread.sleep(100) } catch (_: Exception) {}
+                enc = h264StreamingEncoder?.h264HardwareEncoder
+                attempts++
+            }
 
-        if (enc == null) {
-            recordingNeeded = false
-            restoreNoViewerCameraState()
-            return Triple(false, "503 Service Unavailable",
-                """{"error":"no_encoder","message":"Failed to initialize H.264 encoder"}"""
-            )
-        }
+            if (enc == null) {
+                recordingNeeded = false
+                restoreNoViewerCameraState()
+                return Triple(false, "503 Service Unavailable",
+                    """{"error":"no_encoder","message":"Failed to initialize H.264 encoder"}"""
+                )
+            }
 
-        return try {
-            val recorder = LocalRecorder(this, enc.width, enc.height)
-            recorder.start()
-            enc.onRecordFrame = { bytes, isKey, pts -> recorder.feedFrame(bytes, isKey, pts) }
-            enc.requestKeyFrame()
-            localRecorder = recorder
-            recordingNeeded = false
-            Triple(true, "201 Created", recorder.statusJson())
-        } catch (e: Exception) {
-            Log.e(TAG, "startRecording failed", e)
-            recordingNeeded = false
-            restoreNoViewerCameraState()
-            Triple(false, "500 Internal Server Error",
-                """{"error":"start_failed","message":"${e.message?.replace("\"", "'") ?: "unknown error"}"}"""
-            )
+            return try {
+                val recorder = LocalRecorder(this, enc.width, enc.height, trigger)
+                recorder.start()
+                enc.onRecordFrame = { bytes, isKey, pts -> recorder.feedFrame(bytes, isKey, pts) }
+                enc.requestKeyFrame()
+                localRecorder = recorder
+                recordingNeeded = false
+                Triple(true, "201 Created", recorder.statusJson())
+            } catch (e: Exception) {
+                Log.e(TAG, "startRecording failed", e)
+                recordingNeeded = false
+                restoreNoViewerCameraState()
+                Triple(false, "500 Internal Server Error",
+                    """{"error":"start_failed","message":"${e.message?.replace("\"", "'") ?: "unknown error"}"}"""
+                )
+            }
         }
     }
 
     fun stopRecording(): RecordingResponse {
-        val recorder = localRecorder ?: return Triple(false, "409 Conflict",
-            """{"error":"not_recording","message":"No recording is in progress"}"""
-        )
-        return try {
-            h264StreamingEncoder?.h264HardwareEncoder?.onRecordFrame = null
-            val finalStatus = recorder.statusJson()
-            recorder.stop()
-            localRecorder = null
-
-            // If no remote network streaming clients are connected, update camera state
-            if (!encoders.any { it.hasClients() }) {
-                restoreNoViewerCameraState()
-            }
-            Triple(true, "200 OK", finalStatus)
-        } catch (e: Exception) {
-            Log.e(TAG, "stopRecording failed", e)
-            localRecorder = null
-            Triple(false, "500 Internal Server Error",
-                """{"error":"stop_failed","message":"${e.message?.replace("\"", "'") ?: "unknown error"}"}"""
+        synchronized(recordingLock) {
+            val recorder = localRecorder ?: return Triple(false, "409 Conflict",
+                """{"error":"not_recording","message":"No recording is in progress"}"""
             )
+            return try {
+                if (recorder.trigger == LocalRecorder.Trigger.MOTION) {
+                    motionStopJob?.cancel()
+                    motionStopJob = null
+                }
+                h264StreamingEncoder?.h264HardwareEncoder?.onRecordFrame = null
+                val finalStatus = recorder.statusJson()
+                recorder.stop()
+                localRecorder = null
+
+                // If no remote network streaming clients are connected, update camera state
+                if (!encoders.any { it.hasClients() }) {
+                    restoreNoViewerCameraState()
+                }
+                Triple(true, "200 OK", finalStatus)
+            } catch (e: Exception) {
+                Log.e(TAG, "stopRecording failed", e)
+                localRecorder = null
+                Triple(false, "500 Internal Server Error",
+                    """{"error":"stop_failed","message":"${e.message?.replace("\"", "'") ?: "unknown error"}"}"""
+                )
+            }
         }
     }
 
     fun getRecordingStatus(): String {
         return localRecorder?.statusJson()
             ?: """{"recording":false}"""
+    }
+
+    /** Motion true starts a motion clip; motion false schedules the auto-stop after the set delay. */
+    private fun handleMotionRecording(active: Boolean) {
+        if (active) {
+            motionStopJob?.cancel()
+            motionStopJob = null
+            lifecycleScope.launch(Dispatchers.IO) { startMotionRecordingIfNeeded() }
+        } else {
+            scheduleMotionRecordingStop()
+        }
+    }
+
+    private fun startMotionRecordingIfNeeded() {
+        if (!motionEnabled() || localRecorder?.isRecording == true) return
+        val (ok, status, body) = startRecording(LocalRecorder.Trigger.MOTION)
+        if (!ok) {
+            Log.w(TAG, "Motion recording failed to start: $status $body")
+            return
+        }
+        // Record on Motion may have been turned off, or motion cleared, while the camera/encoder
+        // was starting. In both cases the clip should not linger.
+        if (!motionEnabled()) {
+            stopRecording()
+        } else if (motionMonitor?.detector?.active != true) {
+            scheduleMotionRecordingStop()
+        }
+    }
+
+    private fun scheduleMotionRecordingStop() {
+        val recorder = localRecorder
+        if (recorder?.isRecording != true || recorder.trigger != LocalRecorder.Trigger.MOTION) return
+        motionStopJob?.cancel()
+        val delaySec = motionMonitor?.stopDelaySeconds ?: MotionMonitor.DEFAULT_STOP_DELAY
+        motionStopJob = lifecycleScope.launch(Dispatchers.IO) {
+            if (delaySec > 0) kotlinx.coroutines.delay(delaySec * 1000L)
+            val current = localRecorder
+            if (current?.isRecording == true &&
+                current.trigger == LocalRecorder.Trigger.MOTION &&
+                motionMonitor?.detector?.active != true) {
+                stopRecording()
+            }
+        }
     }
 
     /**
@@ -2146,6 +2516,10 @@ class StreamingService : LifecycleService() {
      */
     private fun restoreNoViewerCameraState() {
         if (encoders.any { it.hasClients() }) return
+        // Motion detection needs the camera to keep delivering frames with no viewer connected.
+        // Stopping here (e.g. after a motion clip auto-stops) would end detection until the next
+        // client connects, so leave the running pipeline alone.
+        if (motionEnabled()) return
         launchMain {
             if (currentSurfaceProvider != null) {
                 debouncedStartCamera()

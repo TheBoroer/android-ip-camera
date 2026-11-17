@@ -741,7 +741,7 @@ class StreamingServerHelper(
             }
 
             // ---- Recorded files endpoints (Movies/AndroidIPCamera or the custom folder) ----
-            if (fileManager.handleRequest(httpMethod, path, writer, outputStream)) {
+            if (fileManager.handleRequest(httpMethod, path, uri, headers, writer, outputStream)) {
                 try { socket.close() } catch (_: Exception) {}
                 return
             }
@@ -1520,7 +1520,13 @@ class StreamingServerHelper(
         val snapshotRes: String,
         val motionDetectionEnabled: Boolean,
         val motionSensitivity: String,
+        val motionRecordStopDelay: String,
         val onvifEnabled: Boolean,
+        val rtspEnabled: Boolean,
+        val rtspAudio: Boolean,
+        val rtspSubSize: String,
+        val rtspSubFps: String,
+        val rtspSubBitrate: String,
     )
 
     private data class DeviceInfo(
@@ -1599,8 +1605,14 @@ class StreamingServerHelper(
                 put("snapshotRes", settings.snapshotRes)
                 put("motionDetectionEnabled", settings.motionDetectionEnabled)
                 put("motionSensitivity", settings.motionSensitivity)
-                // Motion detection is only exposed in the web UI when ONVIF is enabled.
+                put("motionRecordStopDelay", settings.motionRecordStopDelay)
+                // Whether RTSP/ONVIF is enabled. Motion detection is always available in the web UI.
                 put("onvifEnabled", settings.onvifEnabled)
+                put("rtspEnabled", settings.rtspEnabled)
+                put("rtspAudio", settings.rtspAudio)
+                put("rtspSubSize", settings.rtspSubSize)
+                put("rtspSubFps", settings.rtspSubFps)
+                put("rtspSubBitrate", settings.rtspSubBitrate)
             })
             put("appVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty())
         }.toString()
@@ -1750,9 +1762,20 @@ class StreamingServerHelper(
             deviceHasFlash = anyBackCameraWithFlash(),
             audioGain = prefs.getString("audio_gain", "1.0") ?: "1.0",
             snapshotRes = prefs.getString("snapshot_res_$cameraId", "max") ?: "max",
-            motionDetectionEnabled = prefs.getBoolean("motion_detection_enabled", false),
-            motionSensitivity = prefs.getString("motion_sensitivity", "5") ?: "5",
-            onvifEnabled = prefs.getBoolean("rtsp_enabled", false),
+            motionDetectionEnabled = prefs.getBoolean(MotionMonitor.PREF_ENABLED, false),
+            motionSensitivity = prefs.getString(MotionMonitor.PREF_SENSITIVITY, MotionMonitor.DEFAULT_SENSITIVITY.toString())
+                ?: MotionMonitor.DEFAULT_SENSITIVITY.toString(),
+            motionRecordStopDelay = prefs.getString(MotionMonitor.PREF_STOP_DELAY, MotionMonitor.DEFAULT_STOP_DELAY.toString())
+                ?: MotionMonitor.DEFAULT_STOP_DELAY.toString(),
+            onvifEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
+            rtspEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
+            rtspAudio = prefs.getBoolean(RtspServer.PREF_AUDIO, true),
+            rtspSubSize = prefs.getString(RtspServer.PREF_SUB_SIZE, null)
+                ?: RtspServer.DEFAULT_SUB_SIZE.toString(),
+            rtspSubFps = prefs.getString(RtspServer.PREF_SUB_FPS, null)
+                ?: RtspServer.DEFAULT_SUB_FPS.toString(),
+            rtspSubBitrate = prefs.getString(RtspServer.PREF_SUB_BITRATE, null)
+                ?: RtspServer.DEFAULT_SUB_BITRATE_KBPS.toString(),
         )
     }
 
@@ -1812,6 +1835,20 @@ class StreamingServerHelper(
                     group.mapNotNull { focalLengthsOf(it)?.maxOrNull() }.maxOrNull()
                 }
 
+            // Keep the user's saved stream size in the reported list even when the camera is busy
+            // and does not enumerate it right now (Camera1 preview sizes below are only available
+            // while idle). Without this, /info.json can omit the selected size and the web UI would
+            // treat it as unsupported and fall back to Auto.
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            val storedCamId = prefs.getString("camera_id", null)
+            val savedStreamSize = Regex("^(\\d+)x(\\d+)$")
+                .find(prefs.getString("stream_res", "auto") ?: "auto")
+                ?.let { m ->
+                    val w = m.groupValues[1].toIntOrNull()
+                    val h = m.groupValues[2].toIntOrNull()
+                    if (w != null && h != null && w > 0 && h > 0) w to h else null
+                }
+
             // A physical lens can belong to several logical groups (e.g. lens 0 under 5, 6 and 7)
             // and every copy opens the same camera, so list each lens once, under its first group.
             // Done after the group maps above: a lens's zoom range depends on its whole group.
@@ -1830,6 +1867,14 @@ class StreamingServerHelper(
                         @Suppress("DEPRECATION") c1.parameters.supportedPreviewSizes?.forEach { set.add(it.width to it.height) }
                         @Suppress("DEPRECATION") c1.release()
                     } catch (_: Exception) {}
+                }
+                if (savedStreamSize != null) {
+                    val savedApplies = storedCamId == null ||
+                        storedCamId == source.id ||
+                        storedCamId == source.logicalId ||
+                        storedCamId == source.physicalId ||
+                        storedCamId == source.facing
+                    if (savedApplies) set.add(savedStreamSize)
                 }
                 val sizes = set
                     .filter { it.first <= encCaps.maxW && it.second <= encCaps.maxH }
