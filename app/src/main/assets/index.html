@@ -621,6 +621,30 @@
             <input id="focusDistance" type='range' min='-0.05' max='1.0' step='0.05' value='-1'
               data-control='focus_distance' data-badge='focusVal' data-fmt='focus'>
 
+            <label for="noiseReduction">Noise Reduction</label>
+            <select id="noiseReduction" style="margin-bottom: 4px" data-control="noise_reduction">
+              <option value="default">Camera default</option>
+              <option value="off">Off</option>
+              <option value="fast">Fast</option>
+              <option value="high">High quality</option>
+            </select>
+            <div class="hint" style="margin:0 0 12px; font-size:12px; color:#ccc">
+              Smooths grain inside the camera, before anything else sees the picture, so it shows
+              everywhere at once. Most phones use Fast by default.
+            </div>
+
+            <label for="sharpening">Sharpening</label>
+            <select id="sharpening" style="margin-bottom: 4px" data-control="sharpening">
+              <option value="default">Camera default</option>
+              <option value="off">Off</option>
+              <option value="fast">Fast</option>
+              <option value="high">High quality</option>
+            </select>
+            <div class="hint" style="margin:0 0 12px; font-size:12px; color:#ccc">
+              Sharpening also makes grain stand out. Off, with noise reduction on High quality,
+              gives the smoothest picture.
+            </div>
+
             <p class="group-title">Post Processing</p>
 
             <label for="scale">Scale <span class='val-badge' id='scaleVal'>1.0x</span></label>
@@ -659,6 +683,40 @@
               <div class="hint" style="margin:4px 0 0; font-size:12px; color:#ccc">
                 How long to keep a motion recording after motion stops.
               </div>
+            </div>
+
+            <p class="group-title">Video Quality</p>
+
+            <label for="streamBitrate">Stream Quality</label>
+            <select id="streamBitrate" style="margin-bottom: 4px" data-control="stream_bitrate">
+              <option value="auto">Auto (by resolution, about 7 Mbps at 1080x1080)</option>
+              <option value="12000">12 Mbps</option>
+              <option value="8000">8 Mbps</option>
+              <option value="6000">6 Mbps</option>
+              <option value="4000">4 Mbps</option>
+              <option value="3000">3 Mbps</option>
+              <option value="2000">2 Mbps</option>
+              <option value="1500">1.5 Mbps</option>
+              <option value="1000">1 Mbps</option>
+            </select>
+            <div class="hint" style="margin:0 0 12px; font-size:12px; color:#ccc">
+              Bitrate of the H.264 video: Home Assistant, RTSP, ONVIF and recordings. Lower means
+              smaller files. Takes effect within a second, without restarting the camera. The MJPEG
+              view and the phone's own screen are not H.264, so they don't change.
+            </div>
+
+            <label for="streamStillBitrate">Bitrate When Still</label>
+            <select id="streamStillBitrate" style="margin-bottom: 4px" data-control="stream_still_bitrate">
+              <option value="off">Off (always use the stream quality)</option>
+              <option value="2000">2 Mbps</option>
+              <option value="1500">1.5 Mbps</option>
+              <option value="1000">1 Mbps</option>
+              <option value="700">0.7 Mbps</option>
+              <option value="500">0.5 Mbps</option>
+            </select>
+            <div class="hint" style="margin:0 0 12px; font-size:12px; color:#ccc">
+              Drops to this rate while nothing moves and goes back to the stream quality as soon as
+              motion starts. Needs Detect Motion. Recordings always use the full quality.
             </div>
 
             <p class="group-title">Snapshot</p>
@@ -917,8 +975,8 @@
       if (!param) return null;
       if (param === 'focus' || param === 'focus_distance') return 'focusDistance';
       if (param === 'snapshot_res') return 'snapshotRes';
-      // Motion detection and RTSP/substream settings are global, not lens settings.
-      if (param.startsWith('motion_') || param.startsWith('rtsp_')) return null;
+      // Motion detection, RTSP/substream and stream bitrate settings are global, not lens settings.
+      if (param.startsWith('motion_') || param.startsWith('rtsp_') || param.startsWith('stream_')) return null;
       return param.replace(/_([a-z])/g, (m, c) => c.toUpperCase());
     }
 
@@ -1823,7 +1881,8 @@
       } catch (_) { }
     }
 
-    // Fit zoom, exposure, focus and frame-rate controls to what the selected lens supports.
+    // Fit zoom, exposure, focus, noise reduction, sharpening and frame-rate controls to what the
+    // selected lens supports.
     // Limits come from the camera's entry in /info.json; missing fields keep the defaults.
     function updateLensLimits() {
       updateZoomMax();
@@ -1854,6 +1913,16 @@
         if (focusEl) {
           focusEl.disabled = cam?.focus?.adjustable === false;
           refreshBadge(focusEl);
+        }
+      } catch (_) { }
+      try {
+        // Only offer the noise reduction and sharpening modes this lens lists (unknown: all).
+        for (const [id, modes] of [['noiseReduction', cam?.noiseReduction], ['sharpening', cam?.sharpening]]) {
+          const el = getElById(id);
+          if (!el) continue;
+          for (const opt of el.options) {
+            opt.disabled = opt.value !== 'default' && Array.isArray(modes) && !modes.includes(opt.value);
+          }
         }
       } catch (_) { }
       try {

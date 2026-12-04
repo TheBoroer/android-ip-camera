@@ -36,6 +36,11 @@ class H264StreamingEncoder(
      * running, or none possible on this capture path) sub stream viewers get this encoder's frames.
      */
     @Volatile internal var subStreamEncoded = false
+    /**
+     * Bits per second for a new byte-buffer encoder of the given size. The service supplies the
+     * stream quality setting, lowered while nothing moves (see [StreamBitrate]).
+     */
+    @Volatile internal var bitrateFor: (Int, Int) -> Int = { w, h -> H264HardwareEncoder.bitrateFor(w, h) }
     private val releasingEncoders = java.util.concurrent.CopyOnWriteArrayList<H264HardwareEncoder>()
     private var glPipe: CameraGlPipe? = null
     private var backend: CaptureBackend? = null
@@ -81,7 +86,7 @@ class H264StreamingEncoder(
                     outW,
                     outH,
                     fpsCoerced,
-                    H264HardwareEncoder.bitrateFor(outW, outH),
+                    bitrateFor(outW, outH),
                     false
                 ) { d, k, pts -> broadcastH264(d, k, pts) }
                 h264HardwareEncoder = encMutable

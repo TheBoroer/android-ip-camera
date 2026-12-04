@@ -58,6 +58,10 @@ class H264HardwareEncoder(
     /** Optional recording callback. Called with (annexBBytes, isKeyframe, presentationTimeUs). */
     @Volatile var onRecordFrame: ((ByteArray, Boolean, Long) -> Unit)? = null
 
+    /** Current target in bits per second; changed live by [setBitrate]. */
+    @Volatile var bitRate: Int = bitRate
+        private set
+
     @Volatile var hasSurfaceBeenProvided = false
     @Volatile private var isStopped = false
     @Volatile private var isReleasedByCameraX = false
@@ -87,12 +91,45 @@ class H264HardwareEncoder(
             throw e
         }
         thread = Thread { drainLoop() }.apply { isDaemon = true; start() }
-        Log.i(TAG, "H264HardwareEncoder started ${width}x$height @${frameRate}fps ${bitRate / 1000}kbps surface=$useSurface")
+        Log.i(TAG, "H264HardwareEncoder started ${width}x$height @${frameRate}fps ${bitRate / 1000}kbps " +
+            "surface=$useSurface codec=${codec.name} rate modes=${bitrateModes()}")
     }
 
     fun requestKeyFrame() {
         try { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) } catch (_: Exception) {}
     }
+
+    /**
+     * Retargets the running encoder to [bps] without a restart; its rate control eases into the new
+     * target over about a second. Returns true when the target changed.
+     */
+    @Synchronized
+    fun setBitrate(bps: Int): Boolean {
+        val old = bitRate
+        if (bps == old) return false
+        codecLock.read {
+            if (!running || codecReleased) return false
+            try {
+                codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
+            } catch (e: Exception) {
+                Log.w(TAG, "bitrate change to ${bps / 1000}kbps failed: ${e.message}")
+                return false
+            }
+        }
+        bitRate = bps
+        Log.i(TAG, "bitrate ${old / 1000} -> ${bps / 1000} kbps")
+        return true
+    }
+
+    /** Rate-control modes this encoder advertises, for the log (VBR is what it is configured with). */
+    private fun bitrateModes(): String = try {
+        val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).encoderCapabilities
+        listOf(
+            "VBR" to MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+            "CBR" to MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+            "CQ" to MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ,
+        ).filter { caps.isBitrateModeSupported(it.second) }.joinToString("/") { it.first }.ifEmpty { "none" }
+    } catch (_: Exception) { "unknown" }
 
     /** ponytail: NV12 vs I420 is the classic cross-device MediaCodec gotcha — ask the codec which it takes. */
     private fun pickYuvFormat(): Int {
@@ -680,7 +717,7 @@ class H264HardwareEncoder(
          * Target ~0.2 bits/pixel/frame at 30fps (w*h*6) — enough to avoid visible H.264 macroblocking
          * (the old w*h*3 ≈ 0.1 bpp looked "compressed" at 1440x1080). Clamped to the device's range.
          */
-        fun bitrateFor(w: Int, h: Int): Int = clampBitrate(w.toLong() * h * 6)
+        fun bitrateFor(w: Int, h: Int): Int = clampBitrate(StreamBitrate.autoBps(w, h))
 
         /** [bitsPerSecond] within the device encoder's supported range. */
         fun clampBitrate(bitsPerSecond: Long): Int {

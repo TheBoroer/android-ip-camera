@@ -786,6 +786,7 @@ class StreamingService : LifecycleService() {
             )
             // Initialize encoders with the streaming server helper
             h264StreamingEncoder = H264StreamingEncoder(this, streamingServerHelper!!) { Log.i(TAG, "H264: $it"); onLog?.invoke(it) }
+                .also { it.bitrateFor = { w, h -> mainBitrate(w, h) } }
             mjpegStreamingEncoder = MjpegStreamingEncoder(this, streamingServerHelper!!) { Log.i(TAG, "MJPEG: $it"); onLog?.invoke(it) }
             motionMonitor = MotionMonitor(this) { active ->
                 Log.i(TAG, "Motion ${if (active) "started" else "ended"}")
@@ -793,6 +794,7 @@ class StreamingService : LifecycleService() {
                 // Report the start to the relay too, when the camera is associated.
                 if (active) relayClient?.sendMotion()
                 handleMotionRecording(active)
+                applyMainBitrate(active)
                 launchMain { updateMotionScreenWake(active) }
                 onMotionChanged?.invoke(active)
             }
@@ -891,7 +893,7 @@ class StreamingService : LifecycleService() {
                 OnvifStreamInfo(
                     rtspUrl = "$scheme://${getLocalIpAddress()}:$rtspPort${RtspServer.PATH}",
                     width = size.width, height = size.height, fps = fps,
-                    bitrateKbps = H264HardwareEncoder.bitrateFor(size.width, size.height) / 1000,
+                    bitrateKbps = mainBitrate(size.width, size.height, still = false) / 1000,
                 )
             },
             credentials = { streamCredentials() },
@@ -1046,6 +1048,35 @@ class StreamingService : LifecycleService() {
         streamingServerHelper?.getH264Clients()?.isNotEmpty() == true ||
             rtspServer?.hasMainVideoClients() == true ||
             recordingNeeded || localRecorder?.isRecording == true
+
+    /**
+     * True when the main stream may drop to its "bitrate when still": motion detection is on,
+     * no motion event is running (pass [motionActive] from the motion callback itself), and nothing
+     * is being recorded. A motion clip keeps recording for its stop delay after the motion ends,
+     * and that tail stays at full quality too; [stopRecording] drops the rate once it closes.
+     */
+    private fun streamIsStill(motionActive: Boolean = isMotionActive()): Boolean =
+        motionEnabled() && !motionActive && localRecorder?.isRecording != true
+
+    /** Target bitrate for a main-stream encoder of [width]x[height] (see [StreamBitrate]). */
+    private fun mainBitrate(width: Int, height: Int, still: Boolean = streamIsStill()): Int {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        return H264HardwareEncoder.clampBitrate(
+            StreamBitrate.targetBps(width, height, StreamBitrate.quality(prefs), StreamBitrate.stillRate(prefs), still)
+        )
+    }
+
+    /**
+     * Retargets the running main encoder after a stream quality, still bitrate, motion or recording
+     * change. No restart: viewers keep their stream. When motion raises the rate, a keyframe is
+     * requested so the picture sharpens at once instead of over the next second.
+     */
+    private fun applyMainBitrate(motionActive: Boolean = isMotionActive()) {
+        val enc = h264StreamingEncoder?.h264HardwareEncoder ?: return
+        val target = mainBitrate(enc.width, enc.height, streamIsStill(motionActive))
+        val raised = target > enc.bitRate
+        if (enc.setBitrate(target) && raised && motionActive) enc.requestKeyFrame()
+    }
 
     /** A viewer joined a camera that already serves it: hook up what is per-viewer. */
     private fun joinRunningStream() {
@@ -1517,7 +1548,7 @@ class StreamingService : LifecycleService() {
                 size.width,
                 size.height,
                 fpsCoerced,
-                H264HardwareEncoder.bitrateFor(size.width, size.height),
+                mainBitrate(size.width, size.height),
                 true // useSurface = true
             ) { d, k, pts -> h264.broadcastH264(d, k, pts) }
 
@@ -1777,7 +1808,7 @@ class StreamingService : LifecycleService() {
         val fps = prefs.getString("stream_fps", "30")?.toIntOrNull() ?: 30
         val fpsCoerced = fps.coerceIn(1, 60)
         val frame = surfaceEncoderSize(cameraSize)
-        val enc = H264HardwareEncoder(frame.width, frame.height, fpsCoerced, H264HardwareEncoder.bitrateFor(frame.width, frame.height), true) { d, k, pts -> h264StreamingEncoder?.broadcastH264(d, k, pts) }
+        val enc = H264HardwareEncoder(frame.width, frame.height, fpsCoerced, mainBitrate(frame.width, frame.height), true) { d, k, pts -> h264StreamingEncoder?.broadcastH264(d, k, pts) }
         h264StreamingEncoder?.setEncoder(enc)
         streamingServerHelper?.resetH264Wait()
         return CameraGlPipe(enc.inputSurface!!, frame.width, frame.height, fpsCoerced).also {
@@ -1838,7 +1869,18 @@ class StreamingService : LifecycleService() {
         }
         focus?.toFloatOrNull()?.let { b.setManualFocus(it) }
 
+        applyImageTuning(b)
         applyPan(b)
+    }
+
+    /** Stored noise reduction and sharpening for the current camera, pushed to [b]. */
+    private fun applyImageTuning(b: CaptureBackend) {
+        val p = PreferenceManager.getDefaultSharedPreferences(this)
+        val id = camId()
+        b.setImageTuning(
+            CameraTuning.read(p, CameraTuning.NOISE_REDUCTION_PREFIX, id),
+            CameraTuning.read(p, CameraTuning.SHARPENING_PREFIX, id),
+        )
     }
 
     /** Per-camera pan as "x,y" in viewer directions (token then physical id fallback); (0, 0) if unset. */
@@ -2513,6 +2555,8 @@ class StreamingService : LifecycleService() {
                 }
                 prefs.edit().putBoolean(MotionMonitor.PREF_ENABLED, enabled).apply()
                 motionMonitor?.onSettingsChanged()
+                // The still bitrate only applies while motion detection is on.
+                applyMainBitrate()
                 if (!enabled) {
                     // Turning motion detection off also ends any motion clip immediately.
                     motionStopJob?.cancel()
@@ -2532,6 +2576,23 @@ class StreamingService : LifecycleService() {
                         bridgeTorchAcrossIdle()
                     }
                 }
+            }
+            StreamBitrate.PREF_QUALITY -> {
+                if (!StreamBitrate.isQualityValue(value)) return
+                prefs.edit().putString(StreamBitrate.PREF_QUALITY, value).apply()
+                applyMainBitrate()
+            }
+            StreamBitrate.PREF_STILL -> {
+                if (!StreamBitrate.isStillValue(value)) return
+                prefs.edit().putString(StreamBitrate.PREF_STILL, value).apply()
+                applyMainBitrate()
+            }
+            "noise_reduction", "sharpening" -> {
+                if (value !in CameraTuning.CHOICES) return
+                val prefix = if (key == "noise_reduction") CameraTuning.NOISE_REDUCTION_PREFIX else CameraTuning.SHARPENING_PREFIX
+                prefs.edit().putString("$prefix$id", value).apply()
+                if (physicalId.isNotBlank() && physicalId != id) prefs.edit().putString("$prefix$physicalId", value).apply()
+                launchMain { backend?.let { applyImageTuning(it) } }
             }
             MotionMonitor.PREF_WAKE_SCREEN -> {
                 val wake = when (value.lowercase()) {
@@ -2633,6 +2694,8 @@ class StreamingService : LifecycleService() {
                 val recorder = LocalRecorder(this, enc.width, enc.height, trigger)
                 recorder.start()
                 enc.onRecordFrame = { bytes, isKey, pts -> recorder.feedFrame(bytes, isKey, pts) }
+                // Any recording runs at the full stream quality, even while nothing moves.
+                enc.setBitrate(mainBitrate(enc.width, enc.height, still = false))
                 enc.requestKeyFrame()
                 localRecorder = recorder
                 recordingNeeded = false
@@ -2662,6 +2725,7 @@ class StreamingService : LifecycleService() {
                 val finalStatus = recorder.statusJson()
                 recorder.stop()
                 localRecorder = null
+                applyMainBitrate()
 
                 // If no remote network streaming clients are connected, update camera state
                 if (!encoders.any { it.hasClients() }) {

@@ -130,6 +130,9 @@ class CameraXCapture(
     // Cached pan on the sensor's own axes (-1..1). (0, 0) is centred and leaves zoom to CameraX.
     @Volatile private var panX = 0f
     @Volatile private var panY = 0f
+    // Cached Camera2 NOISE_REDUCTION_MODE / EDGE_MODE; null leaves the camera's own default.
+    @Volatile private var noiseReductionMode: Int? = null
+    @Volatile private var edgeMode: Int? = null
     private val main = ContextCompat.getMainExecutor(ctx)
     private val analysisExec = Executors.newSingleThreadExecutor()
 
@@ -307,7 +310,7 @@ class CameraXCapture(
         if (torchEnabled && hasFlashUnit) try { cc?.enableTorch(true) } catch (_: Exception) {}
         zoomRatio?.let { applyZoomWithRetry(it) }
         exposureIndex?.let { try { cc?.setExposureCompensationIndex(it) } catch (_: Exception) {} }
-        applyInteropOptions()   // manual focus and pan
+        applyInteropOptions()   // manual focus, pan, noise reduction and sharpening
     }
 
     /**
@@ -480,11 +483,21 @@ class CameraXCapture(
         applyInteropOptions()
     }
 
+    override fun setImageTuning(noiseReduction: String, sharpening: String) {
+        val nr = CameraTuning.camera2Mode(noiseReduction)
+        val edge = CameraTuning.camera2Mode(sharpening)
+        if (nr == noiseReductionMode && edge == edgeMode) return
+        noiseReductionMode = nr
+        edgeMode = edge
+        applyInteropOptions()
+    }
+
     /**
-     * Pushes every Camera2 interop override this backend owns (manual focus and the panned crop
-     * window) as one set. Camera2CameraControl replaces its whole option set on each call, so
-     * focus and pan always have to be written together or one would wipe out the other.
-     * Interop options win over CameraX's own zoom request, which is what lets the crop move.
+     * Pushes every Camera2 interop override this backend owns (manual focus, the panned crop
+     * window, noise reduction and sharpening) as one set. Camera2CameraControl replaces its whole
+     * option set on each call, so they always have to be written together or one would wipe out
+     * the others. Interop options win over CameraX's own zoom request, which is what lets the
+     * crop move.
      */
     @OptIn(ExperimentalCamera2Interop::class)
     private fun applyInteropOptions() {
@@ -510,6 +523,21 @@ class CameraXCapture(
                 }
                 options.setCaptureRequestOption(CaptureRequest.SCALER_CROP_REGION, crop)
                 any = true
+            }
+            // A mode the lens doesn't list could fail the whole request, so those are skipped.
+            noiseReductionMode?.let { mode ->
+                val available = info.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                if (available?.contains(mode) == true) {
+                    options.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, mode)
+                    any = true
+                } else Log.w(TAG, "noise reduction mode $mode not offered by this camera")
+            }
+            edgeMode?.let { mode ->
+                val available = info.getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+                if (available?.contains(mode) == true) {
+                    options.setCaptureRequestOption(CaptureRequest.EDGE_MODE, mode)
+                    any = true
+                } else Log.w(TAG, "sharpening (edge) mode $mode not offered by this camera")
             }
             if (any) c2.captureRequestOptions = options.build() else c2.clearCaptureRequestOptions()
         } catch (e: Exception) { Log.e(TAG, "interop options: ${e.message}") }

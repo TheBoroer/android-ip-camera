@@ -36,6 +36,12 @@ interface CaptureBackend {
      * continuous autofocus. Backends apply this on a best-effort basis.
      */
     fun setManualFocus(distance: Float)
+    /**
+     * Camera-side noise reduction and sharpening (see [CameraTuning]): each a setting from
+     * [CameraTuning.CHOICES]; [CameraTuning.DEFAULT] leaves the camera's own choice. Modes the lens
+     * doesn't list are skipped. Applied live. Backends without these controls (Camera1) ignore it.
+     */
+    fun setImageTuning(noiseReduction: String, sharpening: String) {}
     /** Wall-clock time of this session's first live frame, or 0 if none has arrived yet. */
     val firstFrameAtMs: Long get() = 0L
     /**

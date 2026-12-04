@@ -1346,7 +1346,9 @@ class StreamingServerHelper(
                 "camera_contrast_$cameraId", "camera_contrast_$physical",
                 "mirror_$cameraId", "mirror_$physical",
                 "snapshot_res_$cameraId", "snapshot_res_$physical",
-                "${FrameCrop.PREF_PREFIX}$cameraId", "${FrameCrop.PREF_PREFIX}$physical"
+                "${FrameCrop.PREF_PREFIX}$cameraId", "${FrameCrop.PREF_PREFIX}$physical",
+                "${CameraTuning.NOISE_REDUCTION_PREFIX}$cameraId", "${CameraTuning.NOISE_REDUCTION_PREFIX}$physical",
+                "${CameraTuning.SHARPENING_PREFIX}$cameraId", "${CameraTuning.SHARPENING_PREFIX}$physical"
             )
             keys.forEach { k -> if (prefs.contains(k)) editor.remove(k) }
             editor.apply()
@@ -1371,7 +1373,9 @@ class StreamingServerHelper(
                     "mirror" to "false",
                     "fps" to "30",
                     "rotate" to "0",
-                    "frame_shape" to FrameCrop.FULL
+                    "frame_shape" to FrameCrop.FULL,
+                    "noise_reduction" to CameraTuning.DEFAULT,
+                    "sharpening" to CameraTuning.DEFAULT
                 )
 
                 // Dispatch each control through the central handler so prefs are re-written
@@ -1492,6 +1496,9 @@ class StreamingServerHelper(
         val maxFps: Int? = null,
         // True when the HAL can move the zoomed crop window off-centre (pan while zoomed).
         val panSupported: Boolean? = null,
+        // Noise reduction / sharpening settings this lens offers (CameraTuning.MODES), null = unknown.
+        val noiseReductionModes: List<String>? = null,
+        val sharpeningModes: List<String>? = null,
     )
 
     // Exposure compensation range in camera index units; one index step equals [step] EV.
@@ -1533,6 +1540,8 @@ class StreamingServerHelper(
         val rtspSubSize: String,
         val rtspSubFps: String,
         val rtspSubBitrate: String,
+        val streamBitrate: String,
+        val streamStillBitrate: String,
     )
 
     private data class DeviceInfo(
@@ -1576,6 +1585,8 @@ class StreamingServerHelper(
                         }
                         camera.maxFps?.let { put("maxFps", it) }
                         camera.panSupported?.let { put("pan", JSONObject().apply { put("supported", it) }) }
+                        camera.noiseReductionModes?.let { put("noiseReduction", JSONArray(it)) }
+                        camera.sharpeningModes?.let { put("sharpening", JSONArray(it)) }
                         put("sizes", JSONArray().apply {
                             camera.sizes.forEach { size ->
                                 put(JSONObject().apply {
@@ -1622,6 +1633,9 @@ class StreamingServerHelper(
                 put("rtspSubSize", settings.rtspSubSize)
                 put("rtspSubFps", settings.rtspSubFps)
                 put("rtspSubBitrate", settings.rtspSubBitrate)
+                // Main stream bitrate: "auto" or kbps; the still rate is "off" or kbps.
+                put("streamBitrate", settings.streamBitrate)
+                put("streamStillBitrate", settings.streamStillBitrate)
             })
             put("appVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty())
         }.toString()
@@ -1737,6 +1751,12 @@ class StreamingServerHelper(
             map["frameShape"] = storedPrefString(FrameCrop.FULL, FrameCrop.PREF_PREFIX)
                 ?.takeIf { it in FrameCrop.SHAPES } ?: FrameCrop.FULL
 
+            // Camera-side noise reduction and sharpening
+            map["noiseReduction"] = storedPrefString(CameraTuning.DEFAULT, CameraTuning.NOISE_REDUCTION_PREFIX)
+                ?.takeIf { it in CameraTuning.CHOICES } ?: CameraTuning.DEFAULT
+            map["sharpening"] = storedPrefString(CameraTuning.DEFAULT, CameraTuning.SHARPENING_PREFIX)
+                ?.takeIf { it in CameraTuning.CHOICES } ?: CameraTuning.DEFAULT
+
             // Snapshot resolution optional (per-camera)
             storedPrefString(null, "snapshot_res_")?.let { map["snapshotRes"] = it }
 
@@ -1795,6 +1815,8 @@ class StreamingServerHelper(
                 ?: RtspServer.DEFAULT_SUB_FPS.toString(),
             rtspSubBitrate = prefs.getString(RtspServer.PREF_SUB_BITRATE, null)
                 ?: RtspServer.DEFAULT_SUB_BITRATE_KBPS.toString(),
+            streamBitrate = StreamBitrate.qualitySetting(prefs),
+            streamStillBitrate = StreamBitrate.stillSetting(prefs),
         )
     }
 
@@ -1996,12 +2018,18 @@ class StreamingServerHelper(
                     source.characteristics.get(CameraCharacteristics.SCALER_CROPPING_TYPE) ==
                         CameraMetadata.SCALER_CROPPING_TYPE_FREEFORM &&
                     (source.characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f) > 1f
+                val noiseReductionModes = CameraTuning.settingsFor(
+                    lensCharacteristic(source, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES))
+                val sharpeningModes = CameraTuning.settingsFor(
+                    lensCharacteristic(source, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES))
                 InfoCamera(
                     source.id, source.facing, label, sizes, hasFlash, sensorOrientation, minZoom, maxZoom,
                     exposure = exposure,
                     focusAdjustable = focusAdjustable,
                     maxFps = maxFps,
                     panSupported = panSupported,
+                    noiseReductionModes = noiseReductionModes,
+                    sharpeningModes = sharpeningModes,
                 )
             }
         } catch (_: Throwable) {
