@@ -28,11 +28,17 @@ class MotionMonitor(
         const val MAX_STOP_DELAY = 300
         private const val TAG = "MotionMonitor"
         private const val SAMPLE_INTERVAL_MS = 200L
+        /**
+         * Motion is ignored this long after the camera (re)starts. On the Samsung A50 exposure
+         * settling fired false motion 2-5 s after each restart (screen off/on restarts the camera).
+         */
+        private const val CAMERA_WARMUP_MS = 6_000L
     }
 
     private val prefs get() = PreferenceManager.getDefaultSharedPreferences(context)
     val detector = MotionDetectorCore(
         sensitivity = { prefs.getString(PREF_SENSITIVITY, "5")?.toIntOrNull() ?: DEFAULT_SENSITIVITY },
+        warmupMs = CAMERA_WARMUP_MS,
         onMotion = onMotion,
     )
     @Volatile private var lastSampleMs = 0L

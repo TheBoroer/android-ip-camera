@@ -75,6 +75,57 @@ class MotionDetectorCoreTest {
         assertEquals(listOf(true), events)
     }
 
+    /** A just-opened camera: one region keeps changing as exposure and focus settle, then holds. */
+    private fun settle(d: MotionDetectorCore, startMs: Long) {
+        for (i in 0..15) d.processGrid(withBlob(40.0, 10, 10, 8, 40.0 + i * 12), startMs + i * 200L)
+        for (i in 16..30) d.processGrid(withBlob(40.0, 10, 10, 8, 220.0), startMs + i * 200L)
+    }
+
+    @Test fun cameraSettlingIsIgnoredDuringWarmup() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
+        settle(d, 0)
+        assertTrue(events.isEmpty())
+    }
+
+    @Test fun cameraSettlingWouldTriggerWithoutWarmup() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(onMotion = { events += it })
+        settle(d, 0)
+        assertEquals(listOf(true), events)
+    }
+
+    @Test fun motionAfterWarmupStillTriggers() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
+        settle(d, 0)
+        // Someone walks through the settled scene (below the region that was settling).
+        for (i in 31..35) {
+            val g = withBlob(40.0, 10, 10, 8, 220.0)
+            for (y in 18 until 24) for (x in i - 20 until i - 14) g[y * w + x] = 200.0
+            d.processGrid(g, i * 200L)
+        }
+        assertEquals(listOf(true), events)
+    }
+
+    @Test fun resetRestartsWarmup() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
+        settle(d, 0)
+        d.reset()   // camera restarted
+        settle(d, 60_000)
+        assertTrue(events.isEmpty())
+    }
+
+    @Test fun clockGoingBackwardsDoesNotStallDetection() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
+        d.processGrid(flat(100.0), 3_600_000)
+        // Wall clock jumps back an hour: detection must not wait for it to catch up.
+        for (i in 1..5) d.processGrid(withBlob(100.0, i * 4, 8, 6, 200.0), i * 200L)
+        assertEquals(listOf(true), events)
+    }
+
     @Test fun singleNoisyFrameIsNotMotion() {
         val events = mutableListOf<Boolean>()
         val d = MotionDetectorCore(onMotion = { events += it })

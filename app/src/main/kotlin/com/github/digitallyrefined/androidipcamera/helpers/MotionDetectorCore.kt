@@ -12,11 +12,15 @@ import kotlin.math.abs
  * Lighting changes re-seed the background instead of counting as motion: a jump in overall
  * brightness of more than [LIGHTING_JUMP] (e.g. an off-frame TV cutting between scenes, a lamp)
  * or a change covering most of the frame. Detection then pauses for [LIGHTING_HOLD_FRAMES].
+ * For [warmupMs] after the first frame (and after every [reset]) the background just follows the
+ * scene, because a freshly opened camera spends a few seconds settling exposure, white balance
+ * and focus, and that settling looks like motion.
  */
 class MotionDetectorCore(
     private val sensitivity: () -> Int = { 5 },      // 1 (least) .. 10 (most sensitive)
     private val holdMs: Long = 8_000L,
     private val startFrames: Int = 2,
+    private val warmupMs: Long = 0L,
     private val onMotion: (Boolean) -> Unit,
 ) {
     companion object {
@@ -33,6 +37,7 @@ class MotionDetectorCore(
     private val bg = DoubleArray(CELLS)
     private val cur = DoubleArray(CELLS)
     private var seeded = false
+    private var seededAtMs = 0L
     private var positives = 0
     private var lastPositiveMs = 0L
     private var cooldown = 0
@@ -78,7 +83,13 @@ class MotionDetectorCore(
     }
 
     private fun evaluate(nowMs: Long) {
-        if (!seeded) { cur.copyInto(bg); seeded = true; return }
+        if (!seeded) { cur.copyInto(bg); seeded = true; seededAtMs = nowMs; return }
+        // Still warming up: track the scene instead of judging it. A clock that went backwards
+        // (negative elapsed) ends the warm-up rather than stalling detection until it catches up.
+        if (nowMs - seededAtMs in 0 until warmupMs) {
+            cur.copyInto(bg); lastChangedFraction = 0.0
+            return
+        }
         var shift = 0.0
         var bgMean = 0.0
         for (i in 0 until CELLS) { shift += cur[i] - bg[i]; bgMean += bg[i] }
