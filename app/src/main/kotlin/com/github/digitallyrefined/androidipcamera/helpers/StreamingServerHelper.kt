@@ -1521,6 +1521,7 @@ class StreamingServerHelper(
         val snapshotRes: String,
         val motionDetectionEnabled: Boolean,
         val motionRecordClips: Boolean,
+        val motionWakeScreen: Boolean,
         val motionSensitivity: String,
         val motionRecordStopDelay: String,
         val recordingRetentionDays: String,
@@ -1608,6 +1609,7 @@ class StreamingServerHelper(
                 put("snapshotRes", settings.snapshotRes)
                 put("motionDetectionEnabled", settings.motionDetectionEnabled)
                 put("motionRecordClips", settings.motionRecordClips)
+                put("motionWakeScreen", settings.motionWakeScreen)
                 put("motionSensitivity", settings.motionSensitivity)
                 put("motionRecordStopDelay", settings.motionRecordStopDelay)
                 put("recordingRetentionDays", settings.recordingRetentionDays)
@@ -1772,6 +1774,7 @@ class StreamingServerHelper(
             snapshotRes = prefs.getString("snapshot_res_$cameraId", "max") ?: "max",
             motionDetectionEnabled = prefs.getBoolean(MotionMonitor.PREF_ENABLED, false),
             motionRecordClips = prefs.getBoolean(MotionMonitor.PREF_RECORD, true),
+            motionWakeScreen = prefs.getBoolean(MotionMonitor.PREF_WAKE_SCREEN, false),
             motionSensitivity = prefs.getString(MotionMonitor.PREF_SENSITIVITY, MotionMonitor.DEFAULT_SENSITIVITY.toString())
                 ?: MotionMonitor.DEFAULT_SENSITIVITY.toString(),
             motionRecordStopDelay = prefs.getString(MotionMonitor.PREF_STOP_DELAY, MotionMonitor.DEFAULT_STOP_DELAY.toString())

@@ -127,6 +127,8 @@ class StreamingService : LifecycleService() {
      * freeze until the phone is unlocked again.
      */
     private var streamingWakeLock: PowerManager.WakeLock? = null
+    /** Keeps the screen lit during a motion event in wake-on-motion mode. Main thread only. */
+    private var motionScreenWakeLock: PowerManager.WakeLock? = null
 
     @Volatile private var frontFacing = false             // false = back camera (read across threads)
     @Volatile private var selectedCameraId: String? = null
@@ -167,7 +169,12 @@ class StreamingService : LifecycleService() {
     var onClientDisconnected: (() -> Unit)? = null
     /** [screenPreviewSuppressed] changed without a viewer event (the encoder surface failed to bind). */
     var onScreenModeChanged: (() -> Unit)? = null
+    /** A motion event started (true) or ended (false). Called on the frame analysis thread. */
+    var onMotionChanged: ((Boolean) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
+
+    /** Whether a motion event is in progress right now. */
+    fun isMotionActive(): Boolean = motionMonitor?.detector?.active == true
 
     private val notificationChannelReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -185,6 +192,8 @@ class StreamingService : LifecycleService() {
     companion object {
         private const val TAG = "StreamingService"
         private const val RETENTION_PURGE_INTERVAL_MS = 60 * 60 * 1000L
+        /** Safety cap on one wake-on-motion screen lock, in case a motion end is never reported. */
+        private const val MOTION_WAKE_MAX_MS = 30 * 60 * 1000L
         private const val NOTIFICATION_ID = 1
         private const val CHANNEL_ID = "streaming_service_channel"
         private const val PREF_CAMERA_ID = "camera_id"
@@ -310,6 +319,8 @@ class StreamingService : LifecycleService() {
             startNotificationChannelCheckFallback()
         }
         startRecordingRetention()
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .registerOnSharedPreferenceChangeListener(wakeScreenPrefListener)
     }
 
     // ---------------- recording retention (auto-purge) ----------------
@@ -345,6 +356,57 @@ class StreamingService : LifecycleService() {
         }
     }
 
+    // ---------------- wake screen on motion (peephole mode) ----------------
+
+    // Held in a field: SharedPreferences only keeps a weak reference to listeners.
+    private val wakeScreenPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        // Covers both the web UI and the phone's settings screen. Turning it on mid-event lights
+        // the screen right away; turning it off lets go of the screen.
+        if (key == MotionMonitor.PREF_WAKE_SCREEN) launchMain { updateMotionScreenWake(isMotionActive()) }
+    }
+
+    /**
+     * Wake-on-motion: lights the screen when a motion event starts and keeps it lit until the event
+     * ends; after that the phone's own screen timeout switches it off. MainActivity shows over the
+     * lock screen and stays black between events, so the screen only shows the camera while
+     * something is moving. When the screen was off and the app wasn't on top, the app is brought
+     * up too. Android allows that from the background only with "Display over other apps" (or when
+     * the app was the last thing on screen), so without it the screen may wake on another app.
+     */
+    private fun updateMotionScreenWake(motionActive: Boolean) {
+        val wanted = motionActive && PreferenceManager.getDefaultSharedPreferences(this)
+            .getBoolean(MotionMonitor.PREF_WAKE_SCREEN, false)
+        val held = motionScreenWakeLock?.isHeld == true
+        if (wanted == held) return
+        if (!wanted) {
+            motionScreenWakeLock?.let { if (it.isHeld) it.release() }
+            motionScreenWakeLock = null
+            return
+        }
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val screenWasOff = !powerManager.isInteractive
+        // A service has no window to turn the screen on with, so this deprecated full-screen lock
+        // is still the way to do it. ON_AFTER_RELEASE restarts the screen timeout when it's let go.
+        @Suppress("DEPRECATION")
+        motionScreenWakeLock = powerManager.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                PowerManager.ON_AFTER_RELEASE,
+            "$packageName:motionWake"
+        ).apply {
+            setReferenceCounted(false)
+            acquire(MOTION_WAKE_MAX_MS)
+        }
+        if (screenWasOff) {
+            // If MainActivity was on top this just re-delivers it; otherwise it comes to the front.
+            try {
+                startActivity(Intent(this, com.github.digitallyrefined.androidipcamera.activities.MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake on motion: could not bring the app up: ${e.message}")
+            }
+        }
+    }
+
     private fun startNotificationChannelCheckFallback() {
         lifecycleScope.launch(Dispatchers.Main) {
             while (isActive) {
@@ -359,6 +421,10 @@ class StreamingService : LifecycleService() {
         super.onDestroy()
         PreferenceManager.getDefaultSharedPreferences(this)
             .unregisterOnSharedPreferenceChangeListener(retentionPrefListener)
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .unregisterOnSharedPreferenceChangeListener(wakeScreenPrefListener)
+        motionScreenWakeLock?.let { if (it.isHeld) it.release() }
+        motionScreenWakeLock = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
             try { unregisterReceiver(notificationChannelReceiver) } catch (_: Exception) {}
         safeStopRecording()
@@ -727,6 +793,8 @@ class StreamingService : LifecycleService() {
                 // Report the start to the relay too, when the camera is associated.
                 if (active) relayClient?.sendMotion()
                 handleMotionRecording(active)
+                launchMain { updateMotionScreenWake(active) }
+                onMotionChanged?.invoke(active)
             }
             rtspServer = RtspServer(
                 AndroidRtspHost(
@@ -2432,6 +2500,15 @@ class StreamingService : LifecycleService() {
                         bridgeTorchAcrossIdle()
                     }
                 }
+            }
+            MotionMonitor.PREF_WAKE_SCREEN -> {
+                val wake = when (value.lowercase()) {
+                    "true", "on", "1" -> true
+                    "false", "off", "0" -> false
+                    else -> return
+                }
+                // MainActivity listens for this key and blacks out or restores the screen.
+                prefs.edit().putBoolean(MotionMonitor.PREF_WAKE_SCREEN, wake).apply()
             }
             MotionMonitor.PREF_RECORD -> {
                 val record = when (value.lowercase()) {

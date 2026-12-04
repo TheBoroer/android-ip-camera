@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -32,6 +33,7 @@ import com.github.digitallyrefined.androidipcamera.R
 import com.github.digitallyrefined.androidipcamera.StreamingService
 import com.github.digitallyrefined.androidipcamera.databinding.ActivityMainBinding
 import com.github.digitallyrefined.androidipcamera.helpers.ListenInterface
+import com.github.digitallyrefined.androidipcamera.helpers.MotionMonitor
 import com.github.digitallyrefined.androidipcamera.helpers.RelayAssociation
 import com.github.digitallyrefined.androidipcamera.helpers.RtspServer
 import java.net.Inet4Address
@@ -49,6 +51,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backGestureCallback: OnBackPressedCallback
     // pipeView's surface size while it exists (null once destroyed).
     private var pipeSurfaceSize: Pair<Int, Int>? = null
+    // Wake-on-motion: the live picture shows until this time after a tap on the black screen.
+    private var peekUntil = 0L
+    private val peekEndRunnable = Runnable { applyMotionWake() }
+
+    // Held in a field: SharedPreferences only keeps a weak reference to listeners.
+    private val wakePreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == MotionMonitor.PREF_WAKE_SCREEN || key == MotionMonitor.PREF_ENABLED) {
+            runOnUiThread { applyMotionWake() }
+        }
+    }
 
     private val pipeSurfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -94,6 +106,10 @@ class MainActivity : AppCompatActivity() {
             streamingService?.onScreenModeChanged = {
                 runOnUiThread { updatePreview() }
             }
+            streamingService?.onMotionChanged = {
+                runOnUiThread { applyMotionWake() }
+            }
+            applyMotionWake()
             streamingService?.onLog = { message ->
                 Log.i(TAG, "Service: $message")
             }
@@ -202,6 +218,17 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.exitButton).setOnClickListener {
             exitApp()
         }
+
+        viewBinding.motionBlackout.setOnClickListener {
+            peekUntil = SystemClock.elapsedRealtime() + PEEK_MS
+            viewBinding.root.removeCallbacks(peekEndRunnable)
+            viewBinding.root.postDelayed(peekEndRunnable, PEEK_MS)
+            applyMotionWake()
+        }
+        // Registered for the activity's whole life so the lock-screen flags follow the setting.
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .registerOnSharedPreferenceChangeListener(wakePreferenceListener)
+        applyMotionWake()
     }
 
     private fun startService() {
@@ -218,6 +245,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         inForeground = true
         if (isBound) updatePreview()
+        applyMotionWake()
         // Refresh the IP address text in case the port was changed in settings
         updateIpAddressText()
         PreferenceManager.getDefaultSharedPreferences(this)
@@ -330,8 +358,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        viewBinding.root.removeCallbacks(peekEndRunnable)
+        PreferenceManager.getDefaultSharedPreferences(this)
+            .unregisterOnSharedPreferenceChangeListener(wakePreferenceListener)
         if (isBound) {
             // The service outlives this activity; don't leave it holding our screen surface.
+            streamingService?.onMotionChanged = null
             streamingService?.setScreenOutput(null)
             unbindService(connection)
             isBound = false
@@ -472,6 +504,38 @@ class MainActivity : AppCompatActivity() {
         syncScreenOutput()
     }
 
+    /**
+     * Wake-on-motion (peephole) mode. Between motion events a black cover hides the picture and
+     * the window drops to its lowest brightness, so the screen looks off until the phone's own
+     * timeout really switches it off. The picture shows while there is motion and for [PEEK_MS]
+     * after a tap. The service turns the screen on when motion starts; showing over the lock
+     * screen lets the picture appear without unlocking. Only active while motion detection is on,
+     * otherwise the screen would just stay black.
+     */
+    private fun applyMotionWake() {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        val enabled = prefs.getBoolean(MotionMonitor.PREF_WAKE_SCREEN, false) &&
+            prefs.getBoolean(MotionMonitor.PREF_ENABLED, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(enabled)
+            setTurnScreenOn(enabled)
+        } else {
+            @Suppress("DEPRECATION")
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (enabled) window.addFlags(flags) else window.clearFlags(flags)
+        }
+        val motion = streamingService?.isMotionActive() == true
+        val peeking = SystemClock.elapsedRealtime() < peekUntil
+        val dark = enabled && !motion && !peeking
+        viewBinding.motionBlackout.visibility = if (dark) View.VISIBLE else View.GONE
+        val brightness = if (dark) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+            else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (window.attributes.screenBrightness != brightness) {
+            window.attributes = window.attributes.apply { screenBrightness = brightness }
+        }
+    }
+
     /** Hands pipeView's surface to the service while it's showing; otherwise detaches it. */
     private fun syncScreenOutput() {
         if (!isBound) return
@@ -509,6 +573,8 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "MainActivity"
         private const val REQUEST_CODE_PERMISSIONS = 10
         private const val PREF_TAP_TO_SETUP_RELAY_PRESSED = "tap_to_setup_relay_pressed"
+        /** How long a tap on the black wake-on-motion screen shows the camera. */
+        private const val PEEK_MS = 30_000L
         private val REQUIRED_PERMISSIONS = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
                 Manifest.permission.CAMERA,

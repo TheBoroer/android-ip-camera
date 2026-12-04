@@ -533,6 +533,13 @@
             <div class="hint" style="margin:0 0 4px 20px; font-size:12px; color:#ccc">
               Turn off to only send motion events and let your NVR do the recording.
             </div>
+            <label style="margin:8px 0 4px 20px;">
+              <input type="checkbox" id="motionWakeScreenCheckbox" onchange="sendControl('motion_wake_screen', this.checked ? 'true' : 'false')" style="margin:0;vertical-align:middle;">
+              <span style="vertical-align:middle;">Wake screen on motion</span>
+            </label>
+            <div class="hint" style="margin:0 0 4px 20px; font-size:12px; color:#ccc">
+              Peephole mode: the phone's screen stays dark and shows the camera only while there is motion. Tap the dark screen to look anytime.
+            </div>
 
             <div id="recordingsSection">
               <div style="display:flex; align-items:center; justify-content:space-between; margin:22px 0 10px;">
@@ -2035,6 +2042,10 @@
       const motionRecordEl = getElById('motionRecordCheckbox');
       if (motionRecordEl && settings.motionRecordClips !== undefined) {
         motionRecordEl.checked = truthy(settings.motionRecordClips);
+      }
+      const motionWakeEl = getElById('motionWakeScreenCheckbox');
+      if (motionWakeEl && settings.motionWakeScreen !== undefined) {
+        motionWakeEl.checked = truthy(settings.motionWakeScreen);
       }
       const audioGain = getElById('audioGain');
       const audioGainVal = getElById('audioGainVal');

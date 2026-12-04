@@ -23,6 +23,11 @@ class MotionMonitor(
         const val PREF_STOP_DELAY = "motion_record_stop_delay"
         /** Whether motion also records clips on the phone. Off = events only (ONVIF / relay). */
         const val PREF_RECORD = "motion_record_clips"
+        /**
+         * Whether the phone's screen stays black and lights up only while there is motion (a
+         * peephole camera). Off by default. See MainActivity.applyMotionWake.
+         */
+        const val PREF_WAKE_SCREEN = "motion_wake_screen"
         const val DEFAULT_SENSITIVITY = 5
         const val DEFAULT_STOP_DELAY = 10
         const val MAX_STOP_DELAY = 300

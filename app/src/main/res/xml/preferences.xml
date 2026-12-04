@@ -85,6 +85,14 @@
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="Screen">
+        <CheckBoxPreference
+            android:key="motion_wake_screen"
+            android:title="Wake Screen on Motion"
+            android:summary="Peephole mode: the screen stays dark and shows the camera only while there is motion. Tap the dark screen to look anytime. Needs Detect Motion on in the web UI. Allow &quot;Display over other apps&quot; so the app can come up even when it wasn't on screen."
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
     <PreferenceCategory
         android:title="Startup">
         <EditTextPreference
