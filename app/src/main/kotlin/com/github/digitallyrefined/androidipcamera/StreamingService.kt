@@ -1532,7 +1532,12 @@ class StreamingService : LifecycleService() {
             } finally {
                 img.close()
             }
-        }.also { it.start() }
+        }.also {
+            // Cache the stored zoom/pan/focus first: start() applies them as it binds, instead of
+            // clearing the crop and letting the full view show until applyStored() runs.
+            try { applyStoredControls(it) } catch (_: Exception) {}
+            it.start()
+        }
         Log.i(TAG, "stream ${camId()} api=camerax encoderSurface=$runningWithEncoderSurface")
         notifyScreenModeIfChanged()
     }
@@ -1672,16 +1677,26 @@ class StreamingService : LifecycleService() {
 
     private fun applyStored(b: CaptureBackend) {
         val p = PreferenceManager.getDefaultSharedPreferences(this)
-        // The torch is device-level, not per-camera, so it is restored ahead of the early return
-        // below — the per-camera settings need a resolved camera id, the torch does not.
+        // The torch is device-level, not per-camera, so it is restored here rather than with the
+        // per-camera controls (and never before the camera has started).
         if (p.getString(PREF_CAMERA_TORCH, "off") == "on") {
             b.setTorch(true)
             // The active lens may not own the flash unit (ultra-wide/depth); anchor the torch to
             // the flash-capable rear camera instead so a lens switch never strands the state.
             if (!b.hasFlashUnit) setDeviceTorch(true)
         }
+        applyStoredControls(b)
+    }
+
+    /**
+     * Per-camera exposure, zoom, focus and pan. Also called on a CameraX backend before it
+     * starts: the values are only cached then, and the backend applies them right after it
+     * binds, so the first frames already have the zoom and pan crop. Without that, a restart
+     * shows the full, unzoomed view until [applyStored] catches up.
+     */
+    private fun applyStoredControls(b: CaptureBackend) {
+        val p = PreferenceManager.getDefaultSharedPreferences(this)
         val id = camId()
-        if (id == null) return
         val phys = id.substringAfter(':', id)
         // Prefer token-specific prefs, fallback to physical id prefs
         val exposure = when {
