@@ -72,7 +72,8 @@ class StreamingServerHelper(
     private val onRecordStart: () -> Triple<Boolean, String, String> = { Triple(false, "503 Service Unavailable", """{"error":"unavailable"}""") },
     private val onRecordStop: () -> Triple<Boolean, String, String> = { Triple(false, "409 Conflict", """{"error":"not_recording"}""") },
     private val onRecordStatus: () -> String = { """{"recording":false}""" },
-    private val onStreamingEnabledChanged: (Boolean) -> Unit = {}
+    private val onStreamingEnabledChanged: (Boolean) -> Unit = {},
+    private val isCameraInUse: () -> Boolean = { false }
 ) {
     data class Client(
         val socket: Socket,
@@ -1624,7 +1625,10 @@ class StreamingServerHelper(
 
     private fun buildDeviceInfo(): DeviceInfo {
         val context = context
-        val idle = clients.isEmpty() && h264Clients.isEmpty()
+        // The camera can be open with no HTTP viewers (motion detection, a recording, RTSP, the
+        // phone preview). Probing with Camera1 then evicts that session, and a backgrounded app
+        // is not allowed to reopen it, so only probe when the service says the camera is closed.
+        val idle = !isCameraInUse() && clients.isEmpty() && h264Clients.isEmpty()
         val cameraList = buildCameraInfoList(idle)
         // Gather per-camera stored settings from SharedPreferences. Keys use suffixes like
         // zoom_<cameraId>, exposure_<cameraId>, focus_<cameraId> which are already used
