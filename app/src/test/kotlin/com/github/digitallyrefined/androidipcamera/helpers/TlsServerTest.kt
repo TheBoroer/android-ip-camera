@@ -192,7 +192,7 @@ class TlsServerTest {
         override fun credentials(): RtspCredentials = RtspCredentials.Disabled
         override fun isStreamingEnabled() = true
         override fun audioFormat(): AacFormat? = null
-        override fun createAudioSource(onAccessUnit: (ByteArray, Long) -> Unit): RtspAudioSource? = null
+        override fun createAudioSource(onAccessUnit: (RtspAudioCodec, ByteArray, Long) -> Unit): RtspAudioSource? = null
         override fun onClientConnected() {}
         override fun onClientDisconnected() {}
         override fun requestKeyFrame(stream: RtspStream) {}

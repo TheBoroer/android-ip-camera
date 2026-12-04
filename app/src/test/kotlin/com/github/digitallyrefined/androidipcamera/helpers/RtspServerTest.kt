@@ -68,7 +68,8 @@ class RtspServerTest {
             assertEquals("${c.url}/", describe.headers["content-base"])
             val sdp = String(describe.body)
             assertTrue(sdp, sdp.contains("sprop-parameter-sets=" + RtspBase64.encode(sps) + "," + RtspBase64.encode(pps)))
-            assertTrue(sdp, sdp.contains("a=rtpmap:97 MPEG4-GENERIC/44100/1"))
+            assertTrue(sdp, sdp.contains("a=rtpmap:97 MPEG4-GENERIC/48000/1"))
+            assertFalse(sdp, sdp.contains("opus"))
             assertTrue(server.hasVideoClients())
             assertEquals(1, host.connected.get())
         }
@@ -133,6 +134,53 @@ class RtspServerTest {
             val teardown = c.authenticated("TEARDOWN", "${c.url}/", "Session" to session)
             assertEquals(200, teardown.status)
             waitFor { !server.hasVideoClients() && host.audioStopped.get() == 1 }
+        }
+    }
+
+    @Test
+    fun `opus track is offered and plays alongside video when the phone can encode it`() {
+        host.opus = true
+        server.onVideoFrame(keyFrame, true, nowUs())
+        client().use { c ->
+            val sdp = String(c.authenticated("DESCRIBE", c.url).body)
+            assertTrue(sdp, sdp.contains("a=rtpmap:98 opus/48000/2"))
+            assertTrue(sdp, sdp.contains("a=control:trackID=2"))
+            val video = c.authenticated("SETUP", "${c.url}/trackID=0", "Transport" to "RTP/AVP/TCP;unicast;interleaved=0-1")
+            val session = video.headers["session"]!!.substringBefore(';')
+            // A WebRTC player (go2rtc) takes only the Opus track, not the AAC one.
+            val opus = c.authenticated("SETUP", "${c.url}/trackID=2",
+                "Transport" to "RTP/AVP/TCP;unicast;interleaved=4-5", "Session" to session)
+            assertEquals(200, opus.status)
+            assertEquals(200, c.authenticated("PLAY", "${c.url}/", "Session" to session).status)
+            startFeeding()
+
+            val packets = (1..80).map { c.readInterleaved() }
+            assertTrue(packets.none { it.first == 2 }) // no AAC: that track was never set up
+            val opusPackets = packets.filter { it.first == 4 }.map { it.second }
+            assertTrue(opusPackets.size >= 2)
+            assertEquals(98, opusPackets.first()[1].toInt() and 0x7f)
+            assertFalse(marker(opusPackets.first()))
+            // One Opus packet per RTP packet, payload untouched after the 12-byte header.
+            assertEquals(12 + 80, opusPackets.first().size)
+            assertEquals(1, opusPackets.first()[12].toInt())
+            // 48 kHz clock: frames fed ~20 ms apart land roughly 960 ticks apart.
+            val step = timestamp(opusPackets[1]) - timestamp(opusPackets[0])
+            assertTrue("opus timestamp step $step", step in 480L..4_800L)
+
+            stopFeeding()
+            assertEquals(1, host.audioStarted.get())
+            assertEquals(200, c.authenticated("TEARDOWN", "${c.url}/", "Session" to session).status)
+            waitFor { host.audioStopped.get() == 1 }
+        }
+    }
+
+    @Test
+    fun `opus track is refused when the phone has no opus encoder`() {
+        server.onVideoFrame(keyFrame, true, nowUs())
+        client().use { c ->
+            c.authenticated("DESCRIBE", c.url)
+            val opus = c.authenticated("SETUP", "${c.url}/trackID=2", "Transport" to "RTP/AVP/TCP;unicast;interleaved=4-5")
+            assertEquals(404, opus.status)
         }
     }
 
@@ -257,7 +305,11 @@ class RtspServerTest {
             var i = 0
             while (feeding) {
                 server.onVideoFrame(if (i % 5 == 2) keyFrame else deltaFrame, i % 5 == 2, nowUs())
-                host.audioSink.get()?.invoke(ByteArray(180) { it.toByte() }, nowUs())
+                host.audioSink.get()?.let { sink ->
+                    val ptsUs = nowUs()
+                    sink(RtspAudioCodec.AAC, ByteArray(180) { it.toByte() }, ptsUs)
+                    if (host.opus) sink(RtspAudioCodec.OPUS, ByteArray(80) { (it + 1).toByte() }, ptsUs)
+                }
                 i++
                 Thread.sleep(20)
             }
@@ -283,6 +335,9 @@ class RtspServerTest {
 
     private fun seq(packet: ByteArray) = ((packet[2].toInt() and 0xff) shl 8) or (packet[3].toInt() and 0xff)
 
+    private fun timestamp(packet: ByteArray): Long =
+        (4..7).fold(0L) { acc, i -> (acc shl 8) or (packet[i].toLong() and 0xff) }
+
     private fun annexB(vararg nals: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
         for (nal in nals) {
@@ -299,13 +354,15 @@ class RtspServerTest {
         val disconnected = AtomicInteger()
         val audioStarted = AtomicInteger()
         val audioStopped = AtomicInteger()
-        val audioSink = AtomicReference<((ByteArray, Long) -> Unit)?>()
+        val audioSink = AtomicReference<((RtspAudioCodec, ByteArray, Long) -> Unit)?>()
+        @Volatile var opus = false
 
         override fun port() = 0
         override fun credentials() = credentials
         override fun isStreamingEnabled() = streaming
-        override fun audioFormat() = AacFormat(44100, 1)
-        override fun createAudioSource(onAccessUnit: (ByteArray, Long) -> Unit) = object : RtspAudioSource {
+        override fun audioFormat() = AacFormat(48000, 1)
+        override fun opusAudio() = opus
+        override fun createAudioSource(onAccessUnit: (RtspAudioCodec, ByteArray, Long) -> Unit) = object : RtspAudioSource {
             override fun start() {
                 audioStarted.incrementAndGet()
                 audioSink.set(onAccessUnit)

@@ -37,10 +37,12 @@ internal class AndroidRtspHost(
     override fun isStreamingEnabled(): Boolean = streamingEnabled()
 
     override fun audioFormat(): AacFormat? =
-        if (prefs.getBoolean(RtspServer.PREF_AUDIO, true) && hasMicrophonePermission()) AacAudioSource.FORMAT else null
+        if (prefs.getBoolean(RtspServer.PREF_AUDIO, true) && hasMicrophonePermission()) MicAudioSource.FORMAT else null
 
-    override fun createAudioSource(onAccessUnit: (ByteArray, Long) -> Unit): RtspAudioSource? =
-        if (hasMicrophonePermission()) AacAudioSource(context, onLog, onAccessUnit) else null
+    override fun opusAudio(): Boolean = MicAudioSource.opusSupported
+
+    override fun createAudioSource(onAccessUnit: (RtspAudioCodec, ByteArray, Long) -> Unit): RtspAudioSource? =
+        if (hasMicrophonePermission()) MicAudioSource(context, opusAudio(), onLog, onAccessUnit) else null
 
     override fun onClientConnected() = clientConnected()
 

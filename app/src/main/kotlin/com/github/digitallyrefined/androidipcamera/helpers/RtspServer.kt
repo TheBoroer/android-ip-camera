@@ -22,11 +22,14 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Microphone capture feeding the RTSP audio track; started while any session plays audio. */
+/** Microphone capture feeding the RTSP audio tracks; started while any session plays audio. */
 internal interface RtspAudioSource {
     fun start()
     fun stop()
 }
+
+/** Codec of an encoded audio frame: [AAC] goes to track 1, [OPUS] to track 2 (see [RtspSdp]). */
+internal enum class RtspAudioCodec { AAC, OPUS }
 
 /** The video streams on offer: [MAIN] at the selected resolution, [SUB] a smaller one for slow links. */
 internal enum class RtspStream {
@@ -46,7 +49,8 @@ internal enum class RtspStream {
 /**
  * RTSP server (RFC 2326) publishing the camera at `rtsp://<ip>:<port>/live` (or `rtsps://` when
  * [tls] is configured): H.264 from the shared
- * hardware encoder and, optionally, AAC audio from the microphone. `/live/sub` serves a smaller
+ * hardware encoder and, optionally, microphone audio as AAC plus (where the phone has an Opus
+ * encoder) an Opus copy for WebRTC players. `/live/sub` serves a smaller
  * sub stream ([RtspStream.SUB]) for slow links; both share the audio track.
  *
  * RTP goes over UDP or interleaved in the RTSP TCP connection, so VLC, ffmpeg, go2rtc/Frigate and
@@ -69,7 +73,10 @@ internal class RtspServer(
         fun isStreamingEnabled(): Boolean
         /** Audio track to offer, or null when audio is off or the microphone permission is missing. */
         fun audioFormat(): AacFormat?
-        fun createAudioSource(onAccessUnit: (ByteArray, Long) -> Unit): RtspAudioSource?
+        /** Also offer the audio as Opus (track 2). Only asked when [audioFormat] is non-null. */
+        fun opusAudio(): Boolean = false
+        /** Source delivering AAC frames, plus Opus frames when [opusAudio] is true. */
+        fun createAudioSource(onAccessUnit: (RtspAudioCodec, ByteArray, Long) -> Unit): RtspAudioSource?
         /** A client needs video: the camera and H.264 encoder must run. */
         fun onClientConnected()
         fun onClientDisconnected()
@@ -228,10 +235,13 @@ internal class RtspServer(
         connections.forEach { c -> c.session?.takeIf { it.stream == stream }?.waitForKeyFrame() }
     }
 
-    private fun onAudioFrame(accessUnit: ByteArray, ptsUs: Long) {
-        val sessions = connections.mapNotNull { c -> c.session?.takeIf { it.playing && it.audio != null } }
+    private fun onAudioFrame(codec: RtspAudioCodec, accessUnit: ByteArray, ptsUs: Long) {
+        val track = if (codec == RtspAudioCodec.OPUS) RtspSdp.OPUS_TRACK else RtspSdp.AUDIO_TRACK
+        // Both codecs come from one microphone clock, so they share [audioClock].
+        val clockNs = audioClock.toClockNs(ptsUs)
+        val sessions = connections.mapNotNull { c -> c.session?.takeIf { it.playing && it.hasTrack(track) } }
         if (sessions.isEmpty()) return
-        val frame = MediaFrame(RtspSdp.AUDIO_TRACK, accessUnit, false, audioClock.toClockNs(ptsUs))
+        val frame = MediaFrame(track, accessUnit, false, clockNs)
         sessions.forEach { it.offer(frame) }
     }
 
@@ -341,10 +351,11 @@ internal class RtspServer(
     /** Runs the shared microphone encoder exactly while some session is playing audio. */
     private fun updateAudioDemand() {
         synchronized(audioLock) {
-            val wanted = running && connections.any { c -> c.session?.let { it.playing && it.audio != null } == true }
+            val wanted = running && connections.any { c -> c.session?.let { it.playing && it.hasAudio } == true }
             val current = audioSource
             if (wanted && current == null) {
-                audioSource = host.createAudioSource { data, ptsUs -> onAudioFrame(data, ptsUs) }?.also { it.start() }
+                audioSource = host.createAudioSource { codec, data, ptsUs -> onAudioFrame(codec, data, ptsUs) }
+                    ?.also { it.start() }
             } else if (!wanted && current != null) {
                 audioSource = null
                 current.stop()
@@ -567,7 +578,11 @@ internal class RtspServer(
             claimVideo()
             val params = awaitParameterSets(stream)
             val origin = socket.localAddress.hostAddress ?: "0.0.0.0"
-            val sdp = RtspSdp.build(origin, random.nextLong() and Long.MAX_VALUE, params?.first, params?.second, host.audioFormat())
+            val audio = host.audioFormat()
+            val sdp = RtspSdp.build(
+                origin, random.nextLong() and Long.MAX_VALUE, params?.first, params?.second,
+                audio, opus = audio != null && host.opusAudio()
+            )
             val base = if (request.uri.endsWith("/")) request.uri else "${request.uri}/"
             respond(
                 cseq, "200 OK",
@@ -609,10 +624,14 @@ internal class RtspServer(
             val cseq = request.cseq
             if (!host.isStreamingEnabled()) return respondStreamingDisabled(cseq)
             val trackIndex = TRACK_ID.find(request.uri)?.groupValues?.get(1)?.toIntOrNull() ?: RtspSdp.VIDEO_TRACK
-            val audioFormat = if (trackIndex == RtspSdp.AUDIO_TRACK) host.audioFormat() else null
-            if ((trackIndex != RtspSdp.VIDEO_TRACK && trackIndex != RtspSdp.AUDIO_TRACK) ||
-                (trackIndex == RtspSdp.AUDIO_TRACK && audioFormat == null)
-            ) {
+            val audioFormat = if (trackIndex != RtspSdp.VIDEO_TRACK) host.audioFormat() else null
+            val offered = when (trackIndex) {
+                RtspSdp.VIDEO_TRACK -> true
+                RtspSdp.AUDIO_TRACK -> audioFormat != null
+                RtspSdp.OPUS_TRACK -> audioFormat != null && host.opusAudio()
+                else -> false
+            }
+            if (!offered) {
                 respond(cseq, "404 Not Found")
                 return true
             }
@@ -637,10 +656,13 @@ internal class RtspServer(
                 respond(cseq, "455 Method Not Valid in This State")
                 return true
             }
-            val track = if (trackIndex == RtspSdp.VIDEO_TRACK) {
-                current.setupTrack(trackIndex, transport, request.uri, RtspSdp.VIDEO_PAYLOAD_TYPE, RtspSdp.VIDEO_CLOCK_RATE)
-            } else {
-                current.setupTrack(trackIndex, transport, request.uri, RtspSdp.AUDIO_PAYLOAD_TYPE, audioFormat!!.sampleRate)
+            val track = when (trackIndex) {
+                RtspSdp.VIDEO_TRACK ->
+                    current.setupTrack(trackIndex, transport, request.uri, RtspSdp.VIDEO_PAYLOAD_TYPE, RtspSdp.VIDEO_CLOCK_RATE)
+                RtspSdp.OPUS_TRACK ->
+                    current.setupTrack(trackIndex, transport, request.uri, RtspSdp.OPUS_PAYLOAD_TYPE, RtspSdp.OPUS_CLOCK_RATE)
+                else ->
+                    current.setupTrack(trackIndex, transport, request.uri, RtspSdp.AUDIO_PAYLOAD_TYPE, audioFormat!!.sampleRate)
             }
             if (track == null) {
                 // No UDP port pair could be bound; clients fall back to TCP on 461.
@@ -802,6 +824,8 @@ internal class RtspServer(
             private set
         @Volatile var audio: Track? = null
             private set
+        @Volatile var opus: Track? = null
+            private set
         @Volatile var playing = false
             private set
         @Volatile private var stopped = false
@@ -811,8 +835,19 @@ internal class RtspServer(
         @Volatile private var droppedBacklogs = 0
         @Volatile private var lastOverflowLogNs: Long? = null
 
-        val hasTracks: Boolean get() = video != null || audio != null
-        val usesUdp: Boolean get() = video?.udp != null || audio?.udp != null
+        private val tracks: List<Track> get() = listOfNotNull(video, audio, opus)
+        val hasTracks: Boolean get() = tracks.isNotEmpty()
+        val hasAudio: Boolean get() = audio != null || opus != null
+        val usesUdp: Boolean get() = tracks.any { it.udp != null }
+
+        private fun trackAt(index: Int): Track? = when (index) {
+            RtspSdp.VIDEO_TRACK -> video
+            RtspSdp.AUDIO_TRACK -> audio
+            RtspSdp.OPUS_TRACK -> opus
+            else -> null
+        }
+
+        fun hasTrack(index: Int): Boolean = trackAt(index) != null
 
         fun setupTrack(index: Int, transport: RtspTransport, controlUrl: String, payloadType: Int, clockRate: Int): Track? {
             val rtp = RtpStream(payloadType, clockRate, random.nextInt(), random.nextInt(0x10000), random.nextInt())
@@ -823,8 +858,12 @@ internal class RtspServer(
                 val sockets = bindUdpPair() ?: return null
                 Track(controlUrl, rtp, null, UdpTarget(sockets.first, sockets.second, connection.address, ports.first, ports.second))
             }
-            val previous = if (index == RtspSdp.VIDEO_TRACK) video else audio
-            if (index == RtspSdp.VIDEO_TRACK) video = track else audio = track
+            val previous = trackAt(index)
+            when (index) {
+                RtspSdp.VIDEO_TRACK -> video = track
+                RtspSdp.OPUS_TRACK -> opus = track
+                else -> audio = track
+            }
             previous?.close()
             return track
         }
@@ -853,12 +892,13 @@ internal class RtspServer(
             return null
         }
 
-        fun rtpInfo(): String = listOfNotNull(video, audio).joinToString(",") { "url=${it.controlUrl};seq=${it.rtp.sequence}" }
+        fun rtpInfo(): String = tracks.joinToString(",") { "url=${it.controlUrl};seq=${it.rtp.sequence}" }
 
         fun summary(): String = listOfNotNull(
             "${stream.name.lowercase(Locale.US)} stream",
             video?.let { "video over ${if (it.udp != null) "UDP" else "TCP"}" },
-            audio?.let { "audio over ${if (it.udp != null) "UDP" else "TCP"}" }
+            audio?.let { "AAC audio over ${if (it.udp != null) "UDP" else "TCP"}" },
+            opus?.let { "Opus audio over ${if (it.udp != null) "UDP" else "TCP"}" }
         ).joinToString(", ")
 
         fun startPlaying() {
@@ -885,8 +925,7 @@ internal class RtspServer(
             playing = false
             sender?.interrupt()
             queue.clear()
-            video?.close()
-            audio?.close()
+            tracks.forEach { it.close() }
         }
 
         fun offer(frame: MediaFrame) {
@@ -923,25 +962,30 @@ internal class RtspServer(
         }
 
         private fun send(frame: MediaFrame) {
-            val track = (if (frame.track == RtspSdp.VIDEO_TRACK) video else audio) ?: return
-            val payloads = if (frame.track == RtspSdp.VIDEO_TRACK) {
-                if (videoWaitingKey) {
-                    if (!frame.isKey) return
-                    videoWaitingKey = false
+            val track = trackAt(frame.track) ?: return
+            val payloads = when (frame.track) {
+                RtspSdp.VIDEO_TRACK -> {
+                    if (videoWaitingKey) {
+                        if (!frame.isKey) return
+                        videoWaitingKey = false
+                    }
+                    H264RtpPacketizer.payloads(frame.data)
                 }
-                H264RtpPacketizer.payloads(frame.data)
-            } else {
-                AacRtpPacketizer.payloads(frame.data)
+                RtspSdp.OPUS_TRACK -> OpusRtpPacketizer.payloads(frame.data)
+                else -> AacRtpPacketizer.payloads(frame.data)
             }
             if (payloads.isEmpty()) return
             val timestamp = track.rtp.timestampAt(frame.clockNs, epochNs)
-            val packets = payloads.mapIndexed { i, payload -> track.rtp.packet(payload, i == payloads.lastIndex, timestamp) }
+            // The marker ends a video frame or AAC unit. Opus (RFC 7587) leaves it clear: it would
+            // mean the first packet after a silence gap, and the encoder runs without DTX.
+            val markLast = frame.track != RtspSdp.OPUS_TRACK
+            val packets = payloads.mapIndexed { i, payload -> track.rtp.packet(payload, markLast && i == payloads.lastIndex, timestamp) }
             transmit(track, packets, rtcp = false)
         }
 
         /** RTCP sender reports every few seconds per track, so players can sync audio and video. */
         private fun sendReports() {
-            for (track in listOfNotNull(video, audio)) {
+            for (track in tracks) {
                 if (track.rtp.packetCount == 0L) continue
                 val now = System.nanoTime()
                 val last = track.lastReportNs

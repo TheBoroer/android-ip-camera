@@ -108,6 +108,16 @@ internal object AacRtpPacketizer {
     }
 }
 
+/**
+ * Opus over RTP (RFC 7587): each packet carries exactly one Opus packet, unfragmented. A 20 ms
+ * mono frame is a few hundred bytes at most, so anything over the payload limit is not valid
+ * encoder output and is dropped.
+ */
+internal object OpusRtpPacketizer {
+    fun payloads(packet: ByteArray, maxPayload: Int = RTP_MAX_PAYLOAD): List<ByteArray> =
+        if (packet.isEmpty() || packet.size > maxPayload) emptyList() else listOf(packet)
+}
+
 /** RTCP packets the server sends (RFC 3550). */
 internal object RtcpPackets {
     private const val NTP_UNIX_OFFSET_S = 2_208_988_800L

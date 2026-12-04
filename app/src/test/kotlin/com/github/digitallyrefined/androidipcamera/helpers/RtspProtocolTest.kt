@@ -2,6 +2,7 @@ package com.github.digitallyrefined.androidipcamera.helpers
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -156,6 +157,32 @@ class RtspProtocolTest {
         assertTrue(lines.contains("a=rtpmap:97 MPEG4-GENERIC/44100/1"))
         assertTrue(lines.any { it.startsWith("a=fmtp:97 ") && it.contains("mode=AAC-hbr") && it.contains("config=1208") })
         assertTrue(lines.contains("a=control:trackID=1"))
+    }
+
+    @Test
+    fun `sdp adds an opus track after aac when asked`() {
+        val sdp = RtspSdp.build("192.168.1.5", 42, null, null, AacFormat(48000, 1), opus = true)
+        val lines = sdp.split("\r\n")
+        val aac = lines.indexOf("m=audio 0 RTP/AVP 97")
+        val opus = lines.indexOf("m=audio 0 RTP/AVP 98")
+        assertTrue(aac in 0 until opus)
+        // RFC 7587: always opus/48000/2, whatever the encoder actually runs at.
+        assertTrue(lines.contains("a=rtpmap:98 opus/48000/2"))
+        assertTrue(lines.contains("a=fmtp:98 sprop-stereo=0"))
+        assertEquals("a=control:trackID=2", lines.drop(opus).first { it.startsWith("a=control:") })
+    }
+
+    @Test
+    fun `sdp without aac has no opus track either`() {
+        assertFalse(RtspSdp.build("10.0.0.1", 1, null, null, null, opus = true).contains("opus"))
+    }
+
+    @Test
+    fun `opus packets go out whole, one per rtp packet`() {
+        val packet = ByteArray(120) { it.toByte() }
+        assertArrayEquals(packet, OpusRtpPacketizer.payloads(packet).single())
+        assertTrue(OpusRtpPacketizer.payloads(ByteArray(0)).isEmpty())
+        assertTrue(OpusRtpPacketizer.payloads(ByteArray(2000), maxPayload = 1400).isEmpty())
     }
 
     @Test

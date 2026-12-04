@@ -313,15 +313,33 @@ internal data class AacFormat(val sampleRate: Int, val channels: Int) {
     }
 }
 
-/** Session description returned by DESCRIBE. Video is track 0, audio (when offered) track 1. */
+/**
+ * Session description returned by DESCRIBE. Video is track 0; audio (when offered) is AAC on
+ * track 1 and, optionally, the same sound as Opus on track 2.
+ *
+ * Both audio codecs are needed: Home Assistant's recorder and HLS keep only AAC (or MP3) audio,
+ * and pick the first audio track, while WebRTC players (go2rtc / Home Assistant's live view)
+ * can only play Opus or G.711. Each client sets up the track it can use.
+ */
 internal object RtspSdp {
     const val VIDEO_TRACK = 0
     const val AUDIO_TRACK = 1
+    const val OPUS_TRACK = 2
     const val VIDEO_PAYLOAD_TYPE = 96
     const val AUDIO_PAYLOAD_TYPE = 97
+    const val OPUS_PAYLOAD_TYPE = 98
     const val VIDEO_CLOCK_RATE = 90_000
+    /** RFC 7587: Opus RTP always runs a 48 kHz clock and is announced as 2 channels. */
+    const val OPUS_CLOCK_RATE = 48_000
 
-    fun build(originAddress: String, sessionId: Long, sps: ByteArray?, pps: ByteArray?, audio: AacFormat?): String {
+    fun build(
+        originAddress: String,
+        sessionId: Long,
+        sps: ByteArray?,
+        pps: ByteArray?,
+        audio: AacFormat?,
+        opus: Boolean = false
+    ): String {
         val addressType = if (originAddress.contains(':')) "IP6" else "IP4"
         val fmtp = StringBuilder("packetization-mode=1")
         if (sps != null && sps.size >= 4) {
@@ -351,6 +369,12 @@ internal object RtspSdp {
             lines += "a=fmtp:$AUDIO_PAYLOAD_TYPE streamtype=5;profile-level-id=15;mode=AAC-hbr;" +
                 "config=${audio.audioSpecificConfig()};sizelength=13;indexlength=3;indexdeltalength=3"
             lines += "a=control:trackID=$AUDIO_TRACK"
+            if (opus) {
+                lines += "m=audio 0 RTP/AVP $OPUS_PAYLOAD_TYPE"
+                lines += "a=rtpmap:$OPUS_PAYLOAD_TYPE opus/$OPUS_CLOCK_RATE/2"
+                lines += "a=fmtp:$OPUS_PAYLOAD_TYPE sprop-stereo=0"
+                lines += "a=control:trackID=$OPUS_TRACK"
+            }
         }
         return lines.joinToString("\r\n", postfix = "\r\n")
     }
