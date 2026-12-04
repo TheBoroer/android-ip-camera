@@ -509,11 +509,14 @@ class StreamingService : LifecycleService() {
      * True when the camera's encoder output is (or is about to be) bound. On top of frame analysis
      * and still capture, CameraX's own screen preview would then be a 4th camera stream, which
      * most HALs can't run, so MainActivity shows the GL pipe's copy of the frames instead (see
-     * [setScreenOutput]). Lenses without a surface encoder keep CameraX's preview.
+     * [setScreenOutput]). Lenses without a surface encoder keep CameraX's preview: their H.264
+     * runs from analysis frames, there is no pipe, and hiding the preview would leave the screen
+     * black whenever an RTSP viewer is connected or a clip is recording.
      */
     fun screenPreviewSuppressed(): Boolean =
         wantsEncoderSurface() ||
-            h264StreamingEncoder?.hasClients() == true || recordingNeeded || localRecorder?.isRecording == true ||
+            // A recording is about to create the encoder, on a lens that will bind its surface.
+            ((recordingNeeded || localRecorder?.isRecording == true) && surfaceEncoderUsable()) ||
             // Camera1 always runs the pipe, and a session started before a fallback keeps its pipe.
             (captureRunning && runningWithEncoderSurface)
 
@@ -919,8 +922,11 @@ class StreamingService : LifecycleService() {
      * viewer and reset the zoom for ~3 s. With no H.264 consumer the encoder simply isn't fed
      * (see [encoderFeedWanted]).
      */
-    private fun wantsEncoderSurface(): Boolean =
-        h264StreamingEncoder != null && supportsSurfaceEncoder() && encoderSurfaceFailedKey != encoderSurfaceKey()
+    private fun wantsEncoderSurface(): Boolean = h264StreamingEncoder != null && surfaceEncoderUsable()
+
+    /** The lens can take the encoder surface and this lens and size haven't failed to bind it. */
+    private fun surfaceEncoderUsable(): Boolean =
+        supportsSurfaceEncoder() && encoderSurfaceFailedKey != encoderSurfaceKey()
 
     private fun encoderSurfaceKey(): String = "${camId()}@${desiredSize()}"
 
