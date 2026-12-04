@@ -74,6 +74,9 @@ class CameraGlPipe(
     /** Clockwise rotation (degrees) applied to the camera frame. This is the only rotation source:
      *  the surface transform's sensor orientation is deliberately ignored (quantised to 90° steps). */
     @Volatile var rotation: Int = 0
+    /** Frame shape (width/height as viewers see it, see [FrameCrop]); null shows the full picture.
+     *  Every output, the phone screen included, draws the same centred crop. */
+    @Volatile var cropAspect: Double? = null
     @Volatile var frameWidth: Int = 0
     @Volatile var frameHeight: Int = 0
     /**
@@ -90,7 +93,7 @@ class CameraGlPipe(
         private set
 
     private val quad = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-        put(floatArrayOf(-1f,-1f, 0f,0f,  1f,-1f, 1f,0f,  -1f,1f, 0f,1f,  1f,1f, 1f,1f)); position(0)
+        put(QUAD); position(0)
     }
     private val rotatedQuad = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
     private val stMatrix = FloatArray(16)
@@ -231,6 +234,15 @@ class CameraGlPipe(
         // Use externally-provided frame dimensions (from CameraX Preview use case) to
         // letterbox when the camera output aspect ratio differs from the pipe surface.
         var fw = frameWidth; var fh = frameHeight
+        // Share of the camera texture kept by the frame shape, centred. The shape follows the
+        // stream's rotation even on the screen, which turns the picture its own way.
+        var keepU = 1f; var keepV = 1f
+        if (fw > 0 && fh > 0) {
+            val crop = FrameCrop.region(fw, fh, this.rotation, cropAspect)
+            keepU = crop.width.toFloat() / fw
+            keepV = crop.height.toFloat() / fh
+            fw = crop.width; fh = crop.height
+        }
         if (fw > 0 && fh > 0) {
             // The quad is rotated [rot]° below, so the drawn content dimensions are swapped
             // for right-angle rotations — letterbox against the rotated shape.
@@ -251,29 +263,27 @@ class CameraGlPipe(
             GLES20.glViewport(vpX, vpY, vpW, vpH)
         }
 
-        // When rotation is a non-zero multiple of 90° (or the picture is flipped), build a scratch
-        // buffer with the quad's positions rotated clockwise about the origin, then flipped
-        // left-right if asked (texture coords untouched).
+        // When rotation is a non-zero multiple of 90° (or the picture is flipped or cropped), build
+        // a scratch buffer with the quad's positions rotated clockwise about the origin, then
+        // flipped left-right if asked, and the texture coords narrowed to the crop.
         val buf: FloatBuffer
-        if (rot == 90 || rot == 180 || rot == 270 || flipX) {
-            val src = FloatArray(16)
-            quad.rewind()
-            quad.get(src)
-            quad.position(0)
+        if (rot == 90 || rot == 180 || rot == 270 || flipX || keepU < 1f || keepV < 1f) {
             val q = rotatedQuad
             q.rewind()
             for (i in 0 until 4) {
-                val x = src[i * 4]
-                val y = src[i * 4 + 1]
-                val u = src[i * 4 + 2]
-                val v = src[i * 4 + 3]
+                val x = QUAD[i * 4]
+                val y = QUAD[i * 4 + 1]
+                val u = QUAD[i * 4 + 2]
+                val v = QUAD[i * 4 + 3]
                 val (nx, ny) = when (rot) {
                     90 -> y to -x
                     180 -> -x to -y
                     270 -> -y to x
                     else -> x to y
                 }
-                q.put(if (flipX) -nx else nx); q.put(ny); q.put(u); q.put(v)
+                q.put(if (flipX) -nx else nx); q.put(ny)
+                // The crop is centred, so the shader's vertical flip and mirror leave it in place.
+                q.put(0.5f + (u - 0.5f) * keepU); q.put(0.5f + (v - 0.5f) * keepV)
             }
             q.position(0)
             buf = q
@@ -395,6 +405,9 @@ class CameraGlPipe(
         private const val SLOT_SUB = 0
         private const val SLOT_SCREEN = 1
         private const val SLOT_COUNT = 2
+
+        /** Full-screen quad as a triangle strip: x, y position then u, v texture coords per corner. */
+        private val QUAD = floatArrayOf(-1f,-1f, 0f,0f,  1f,-1f, 1f,0f,  -1f,1f, 0f,1f,  1f,1f, 1f,1f)
 
         /** Standard GL vertical flip; SurfaceTexture always applies this regardless of camera. */
         private val GL_FLIP_ONLY = floatArrayOf(

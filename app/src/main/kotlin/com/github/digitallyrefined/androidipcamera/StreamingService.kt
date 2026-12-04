@@ -884,7 +884,8 @@ class StreamingService : LifecycleService() {
                 )
             },
             stream = {
-                val size = desiredSize()
+                // The stream's real frame: cut to the frame shape and turned by rotate=.
+                val size = surfaceEncoderSize(desiredSize())
                 val fps = (prefs.getString("stream_fps", "30")?.toIntOrNull() ?: 30).coerceIn(1, 60)
                 val scheme = if (TlsHelper.isEnabled(this)) "rtsps" else "rtsp"
                 OnvifStreamInfo(
@@ -1252,11 +1253,18 @@ class StreamingService : LifecycleService() {
         id?.let { cm.getCameraCharacteristics(it).get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) }
     } catch (_: Exception) { null }
 
-    /** Encoder frame for a surface path: [want] turned only by the manual rotate= control. */
+    /** Encoder frame for a surface path: [want] cut to the frame shape, then turned only by the
+     *  manual rotate= control. */
     private fun surfaceEncoderSize(want: Size): Size {
-        val (w, h) = CameraGlPipe.frameSize(want.width, want.height, quantizedRotation(readRotatePref()))
+        val rotation = quantizedRotation(readRotatePref())
+        val crop = FrameCrop.region(want.width, want.height, rotation, readFrameAspect())
+        val (w, h) = CameraGlPipe.frameSize(crop.width, crop.height, rotation)
         return Size(w, h)
     }
+
+    /** Per-camera frame shape as width/height seen by viewers; null for the full picture. */
+    private fun readFrameAspect(): Double? =
+        FrameCrop.readAspect(PreferenceManager.getDefaultSharedPreferences(this), camId())
 
     private fun supportsSurfaceEncoder(): Boolean {
         if (frontFacing) return false
@@ -1537,6 +1545,7 @@ class StreamingService : LifecycleService() {
                     it.encoderFeed = ::encoderFeedWanted
                     it.mirror = readMirrorPref()
                     it.rotation = quantizedRotation(readRotatePref())
+                    it.cropAspect = readFrameAspect()
                     it.start()
                     cameraXGlPipe = it
                     attachScreenOutput(it)
@@ -1734,6 +1743,26 @@ class StreamingService : LifecycleService() {
         }
     }
 
+    /**
+     * The surface encoder's frame follows the picture's shape (rotate= and the frame shape), so a
+     * change that resizes it needs a new encoder (the byte-buffer encoder resizes itself per
+     * frame). Applies to both the CameraX and Camera1 GL pipes. Not while recording: restarting
+     * the camera would end the recording.
+     */
+    private fun restartIfSurfaceEncoderSizeChanged() {
+        val current = h264StreamingEncoder?.h264HardwareEncoder ?: return
+        val camera1Pipe = glPipe
+        val pipe = cameraXGlPipe ?: camera1Pipe
+        if (pipe == null || localRecorder?.isRecording == true) return
+        val cameraSize = if (camera1Pipe != null && camera1Pipe.frameWidth > 0 && camera1Pipe.frameHeight > 0) {
+            Size(camera1Pipe.frameWidth, camera1Pipe.frameHeight)
+        } else {
+            desiredSize()
+        }
+        val target = surfaceEncoderSize(cameraSize)
+        if (target.width != current.width || target.height != current.height) debouncedStartCamera()
+    }
+
     /** Quantise a rotation to the nearest 90°, matching the H.264 byte-buffer encoder's snapping
      *  (the raw value is persisted verbatim for the MJPEG pipeline, which rotates arbitrary angles). */
     private fun quantizedRotation(angle: Int): Int {
@@ -1755,8 +1784,9 @@ class StreamingService : LifecycleService() {
             it.encoderFeed = ::encoderFeedWanted
             it.mirror = readMirrorPref()
             it.rotation = quantizedRotation(readRotatePref())
+            it.cropAspect = readFrameAspect()
             it.start()
-            // Camera1 renders at [cameraSize]; the pipe turns that frame into [frame].
+            // Camera1 renders at [cameraSize]; the pipe crops and turns that frame into [frame].
             it.setCameraBufferSize(cameraSize.width, cameraSize.height)
             glPipe = it
             attachScreenOutput(it)
@@ -2172,7 +2202,7 @@ class StreamingService : LifecycleService() {
             launchMain { target.captureStill { out[0] = it; latch.countDown() } }
             val remaining = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(100L)
             try { latch.await(remaining, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
-            result = out[0]?.let { rotateSnapshot(it, readRotatePref()) }
+            result = out[0]?.let { rotateSnapshot(it, readRotatePref(), readFrameAspect()) }
             if (result != null) break
             try { Thread.sleep(150) } catch (_: Exception) {}
         }
@@ -2188,17 +2218,24 @@ class StreamingService : LifecycleService() {
     }
 
     /**
-     * Turn a still's pixels by the manual rotate= setting. EXIF is not touched, so the image
+     * Turn a still's pixels by the manual rotate= setting, then cut it to the frame shape
+     * ([aspect], null for the full picture) around its centre. EXIF is not touched, so the image
      * carries no orientation tag telling a viewer to rotate it on top of the manual angle.
      */
-    private fun rotateSnapshot(jpeg: ByteArray, degrees: Int): ByteArray {
+    private fun rotateSnapshot(jpeg: ByteArray, degrees: Int, aspect: Double?): ByteArray {
         val angle = ((degrees % 360) + 360) % 360
-        if (angle == 0) return jpeg
+        if (angle == 0 && aspect == null) return jpeg
         return try {
             val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
             try {
                 val matrix = Matrix().apply { postRotate(angle.toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                val turned = if (angle == 0) bmp else Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                // The still is already turned here, so the crop is measured with no rotation.
+                val crop = FrameCrop.region(turned.width, turned.height, 0, aspect)
+                val rotated = if (crop.width == turned.width && crop.height == turned.height) turned else
+                    Bitmap.createBitmap(turned, crop.x, crop.y, crop.width, crop.height).also {
+                        if (turned !== bmp && it !== turned) turned.recycle()
+                    }
                 try {
                     if (rotated === bmp) return jpeg
                     val out = ByteArrayOutputStream(jpeg.size)
@@ -2427,22 +2464,17 @@ class StreamingService : LifecycleService() {
                 // The pan is stored in viewer directions, so a turn changes which sensor edge it
                 // points at.
                 launchMain { applyPan(backend) }
-                // The surface encoder's frame follows the picture's shape, so a quarter turn needs
-                // a new encoder (the byte-buffer encoder resizes itself per frame). Applies to both
-                // the CameraX and Camera1 GL pipes. Not while recording: restarting the camera
-                // would end the recording.
-                val current = h264StreamingEncoder?.h264HardwareEncoder
-                val camera1Pipe = glPipe
-                val pipe = cameraXGlPipe ?: camera1Pipe
-                if (pipe != null && current != null && localRecorder?.isRecording != true) {
-                    val cameraSize = if (camera1Pipe != null && camera1Pipe.frameWidth > 0 && camera1Pipe.frameHeight > 0) {
-                        Size(camera1Pipe.frameWidth, camera1Pipe.frameHeight)
-                    } else {
-                        desiredSize()
-                    }
-                    val target = surfaceEncoderSize(cameraSize)
-                    if (target.width != current.width || target.height != current.height) debouncedStartCamera()
-                }
+                restartIfSurfaceEncoderSizeChanged()
+            }
+            "frame_shape" -> {
+                if (value !in FrameCrop.SHAPES) return
+                prefs.edit().putString("${FrameCrop.PREF_PREFIX}$id", value).apply()
+                if (physicalId.isNotBlank() && physicalId != id) prefs.edit().putString("${FrameCrop.PREF_PREFIX}$physicalId", value).apply()
+                val aspect = FrameCrop.aspect(value)
+                // The GL pipes crop live; MJPEG and the byte-buffer encoder read the pref per frame.
+                glPipe?.cropAspect = aspect
+                cameraXGlPipe?.cropAspect = aspect
+                restartIfSurfaceEncoderSizeChanged()
             }
             "scale" -> {
                 // Persist scale per-camera (string like "1.0")

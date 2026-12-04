@@ -101,9 +101,29 @@ class MjpegStreamingEncoder(
         return ByteArray(size).also { turnScratch = it }
     }
 
-    private fun render(nv21: ByteArray, width: Int, height: Int, reuseScratch: Boolean): ByteArray {
+    // Scratch buffer for the frame-shape crop, same reuse rules as [turnScratch].
+    @Volatile private var cropScratch: ByteArray? = null
+
+    private fun cropBuffer(size: Int, reuse: Boolean): ByteArray {
+        if (!reuse) return ByteArray(size)
+        val cached = cropScratch
+        if (cached != null && cached.size == size) return cached
+        return ByteArray(size).also { cropScratch = it }
+    }
+
+    private fun render(frame: ByteArray, frameWidth: Int, frameHeight: Int, reuseScratch: Boolean): ByteArray {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val camId = prefs.getString("camera_id", null)
+        // Frame shape: cut the centred crop out of the raw frame first, so everything below
+        // (turning, scaling, contrast) works on the cropped picture.
+        val crop = FrameCrop.region(frameWidth, frameHeight, FrameCrop.readRotation(prefs, camId), FrameCrop.readAspect(prefs, camId))
+        val width = crop.width
+        val height = crop.height
+        val nv21 = if (width == frameWidth && height == frameHeight) frame else {
+            cropBuffer(width * height * 3 / 2, reuseScratch).also {
+                FrameCrop.cropSemiPlanar(frame, frameWidth, frameHeight, crop, it)
+            }
+        }
         // Rotation is controlled only by the per-camera rotate= setting; the camera's
         // sensor orientation is intentionally ignored.
         val rotation = if (camId != null) {

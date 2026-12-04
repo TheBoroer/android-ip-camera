@@ -333,6 +333,15 @@
       pointer-events: none;
     }
 
+    /* The part of the zoomed view that the frame shape keeps (centred in the pan window). */
+    .pan-crop {
+      position: absolute;
+      box-sizing: border-box;
+      border: 2px dashed #FFD60A;
+      pointer-events: none;
+      display: none;
+    }
+
     .pan-row {
       display: flex;
       align-items: center;
@@ -477,7 +486,7 @@
             <label>Pan <span class='val-badge' id='panVal'>Centred</span></label>
             <div class='pan-row'>
               <div id='panPad' class='pan-pad' title='Drag to move the zoomed view'>
-                <div id='panWindow' class='pan-window'></div>
+                <div id='panWindow' class='pan-window'><div id='panCrop' class='pan-crop'></div></div>
               </div>
               <div class='pan-nudge'>
                 <span></span>
@@ -492,6 +501,20 @@
               </div>
             </div>
             <div class='pan-hint' id='panHint'>Zoom in, then drag the box or use the arrows to aim the view.</div>
+
+            <label for="frameShape">Frame Shape</label>
+            <select id="frameShape" style="margin-bottom: 4px" data-control="frame_shape">
+              <option value="full">Full picture</option>
+              <option value="1:1">Square (1:1)</option>
+              <option value="4:3">4:3</option>
+              <option value="3:4">3:4 (tall)</option>
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16 (tall)</option>
+            </select>
+            <div class="hint" style="margin:0 0 12px; font-size:12px; color:#ccc">
+              Crops the picture around its centre for every viewer, recordings and snapshots.
+              Zoom and pan pick what lands in the crop. Motion outside the crop is ignored.
+            </div>
 
             <p class="group-title">Rotation &amp; Mirror</p>
 
@@ -1123,6 +1146,22 @@
       win.style.height = `${w * 100}%`;
       win.style.left = `${left * 100}%`;
       win.style.top = `${top * 100}%`;
+      // The frame shape keeps a centred part of the zoomed view: outline it inside the box.
+      const crop = getElById('panCrop');
+      if (crop) {
+        const cropAspect = frameShapeAspect();
+        if (cropAspect === null) {
+          crop.style.display = 'none';
+        } else {
+          const cw = cropAspect < panPadAspect ? cropAspect / panPadAspect : 1;
+          const ch = cropAspect < panPadAspect ? 1 : panPadAspect / cropAspect;
+          crop.style.display = 'block';
+          crop.style.width = `${cw * 100}%`;
+          crop.style.height = `${ch * 100}%`;
+          crop.style.left = `${(1 - cw) / 2 * 100}%`;
+          crop.style.top = `${(1 - ch) / 2 * 100}%`;
+        }
+      }
       const badge = getElById('panVal');
       if (badge) badge.textContent = panBadgeText(panX, panY);
       const hint = getElById('panHint');
@@ -1190,20 +1229,59 @@
     // along with the stream. Pan directions are already in the viewer's frame (the server maps
     // them onto the sensor), so only the outline needs to change.
     let panPadShape = '';
+    let panPadAspect = 16 / 9;
+    // Long side over short side of the uncropped picture, learned while no frame shape is set.
+    // Once a crop is on, the stream only carries the cropped shape, so the pad falls back to this.
+    let fullPictureRatio = 16 / 9;
+
+    // Width over height of the selected frame shape, or null for the full picture.
+    function frameShapeAspect() {
+      const v = getElById('frameShape')?.value;
+      if (!v || v === 'full') return null;
+      const [w, h] = v.split(':').map(Number);
+      return w > 0 && h > 0 ? w / h : null;
+    }
+
+    // [width, height] of the uncropped picture as viewers see it (portrait after a 90°/270° turn).
+    function fullPictureDims() {
+      const q = ((Math.round(rotate / 90) % 4) + 4) % 4;
+      const long = Math.round(1000 * fullPictureRatio);
+      return (q === 1 || q === 3) ? [1000, long] : [long, 1000];
+    }
+
+    // Re-shape the pad right away when the frame shape changes, instead of waiting for a frame.
+    function refreshPanPadShape() {
+      panPadShape = '';
+      const [w, h] = fullPictureDims();
+      updatePanPadShape(w, h);
+    }
+
     function updatePanPadShape(w, h) {
       if (!w || !h) return;
+      if (frameShapeAspect() === null) {
+        // Right after switching back to the full picture a few cropped frames are still in
+        // flight; a near-square ratio is one of those, since camera pictures are 4:3 or wider.
+        const ratio = Math.max(w, h) / Math.min(w, h);
+        if (ratio > 1.2) fullPictureRatio = ratio;
+      } else {
+        // The pad always shows the whole picture; only rotation decides which way it stands.
+        [w, h] = fullPictureDims();
+      }
       const shape = `${w} / ${h}`;
       if (shape === panPadShape) return;
       panPadShape = shape;
+      panPadAspect = w / h;
       const pad = getElById('panPad');
       if (!pad) return;
       pad.style.aspectRatio = shape;
       pad.classList.toggle('portrait', h > w);
+      renderPanPad();
     }
 
     (function initPanPad() {
       const pad = getElById('panPad');
       if (!pad) return;
+      getElById('frameShape')?.addEventListener('change', () => refreshPanPadShape());
       pad.addEventListener('pointerdown', (ev) => {
         if (!panEnabled()) return;
         panDragging = true;
@@ -2086,6 +2164,8 @@
           if (b) b.textContent = formatControlValue(el);
         }
       });
+      // The frame shape select may have just changed (camera switch, another viewer).
+      try { refreshPanPadShape(); } catch (_) { }
     }
 
     // Badge showing the actual negotiated resolution (from decoded frames).

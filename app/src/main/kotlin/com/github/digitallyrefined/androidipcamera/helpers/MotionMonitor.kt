@@ -76,10 +76,11 @@ class MotionMonitor(
             val buf = plane.buffer
             val limit = buf.limit()
             val crop = image.cropRect
-            val offset = crop.top * plane.rowStride + crop.left * plane.pixelStride
+            val shape = shapeRegion(crop.width(), crop.height())
+            val offset = (crop.top + shape.y) * plane.rowStride + (crop.left + shape.x) * plane.pixelStride
             detector.process(
                 { i -> val idx = offset + i; if (idx < limit) buf.get(idx).toInt() and 0xFF else 0 },
-                crop.width(), crop.height(), plane.rowStride, plane.pixelStride, now
+                shape.width, shape.height, plane.rowStride, plane.pixelStride, now
             )
         } catch (e: Exception) {
             Log.w(TAG, "motion frame skipped: ${e.message}")
@@ -94,10 +95,23 @@ class MotionMonitor(
             val now = System.currentTimeMillis()
             if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return
             lastSampleMs = now
-            detector.process({ i -> nv21[i].toInt() and 0xFF }, width, height, width, 1, now)
+            val shape = shapeRegion(width, height)
+            val offset = shape.y * width + shape.x
+            detector.process({ i -> nv21[offset + i].toInt() and 0xFF }, shape.width, shape.height, width, 1, now)
         } catch (e: Exception) {
             Log.w(TAG, "motion frame skipped: ${e.message}")
         }
+    }
+
+    /**
+     * The part of a [width]x[height] analysis frame that the stream keeps after the frame shape,
+     * so motion outside the cropped picture is ignored. Centred like the stream's crop; the
+     * analysis frame can have a different aspect than the stream, so the edges are approximate.
+     */
+    private fun shapeRegion(width: Int, height: Int): FrameCrop.Region {
+        val p = prefs
+        val camId = p.getString("camera_id", null)
+        return FrameCrop.region(width, height, FrameCrop.readRotation(p, camId), FrameCrop.readAspect(p, camId))
     }
 
     /** Clears the background and ends an active motion event (e.g. motion turned off). */

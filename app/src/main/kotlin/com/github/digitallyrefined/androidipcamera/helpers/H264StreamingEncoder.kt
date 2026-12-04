@@ -69,8 +69,9 @@ class H264StreamingEncoder(
             // arbitrary-angle rotation would require a full software resample per frame).
             val rotation = ((totalRotation + 45) / 90 * 90) % 360
             val swap = rotation == 90 || rotation == 270
-            val outW = if (swap) image.height else image.width
-            val outH = if (swap) image.width else image.height
+            val crop = FrameCrop.region(image.width, image.height, rotation, FrameCrop.readAspect(prefs, camId))
+            val outW = if (swap) crop.height else crop.width
+            val outH = if (swap) crop.width else crop.height
             if (encMutable == null || encMutable.width != outW || encMutable.height != outH) {
                 invalidatePendingWrites()
                 encMutable?.stop()
@@ -95,7 +96,7 @@ class H264StreamingEncoder(
                     else -> false
                 }
             }
-            encMutable.feed(image, image.imageInfo.timestamp / 1000, mirror, rotation)
+            encMutable.feed(image, image.imageInfo.timestamp / 1000, mirror, rotation, crop)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "processFrame OOM: ${e.message}")
             invalidatePendingWrites()

@@ -113,14 +113,44 @@ class H264HardwareEncoder(
      * buffer is free. [rotation] is an angle in degrees (multiple of 90) applied before encoding so the
      * emitted H.264 stream carries the rotation baked in — downstream clients need no extra transcode.
      * When [rotation] is 90/270 the encoder must already have been created with swapped width/height.
+     * [crop] (even offsets and size, see [FrameCrop.region]) keeps only that part of the frame; the
+     * encoder must then be sized to the turned crop.
      */
-    fun feed(image: ImageProxy, ptsUs: Long, mirror: Boolean = false, rotation: Int = 0) {
+    fun feed(image: ImageProxy, ptsUs: Long, mirror: Boolean = false, rotation: Int = 0, crop: FrameCrop.Region? = null) {
         if (useSurface) return
         codecLock.read {
             if (!running || codecReleased) return
             try {
                 val idx = codec.dequeueInputBuffer(2000)
                 if (idx < 0) return
+
+                val cropped = crop != null &&
+                    (crop.x != 0 || crop.y != 0 || crop.width != image.width || crop.height != image.height)
+                if (cropped) {
+                    // Pack only the crop into a dense YUV array, turn/mirror it if asked, then feed.
+                    val c = crop!!
+                    val srcSize = c.width * c.height * 3 / 2
+                    var srcArr = yuv
+                    if (srcArr == null || srcArr.size != srcSize) { srcArr = ByteArray(srcSize); yuv = srcArr }
+                    toYuv420(image, srcArr, c.width, c.height, c.x, c.y)
+                    val dstSize = width * height * 3 / 2
+                    val out = if (rotation % 360 == 0 && !mirror) srcArr else {
+                        var dstArr = rotYuv
+                        if (dstArr == null || dstArr.size != dstSize) { dstArr = ByteArray(dstSize); rotYuv = dstArr }
+                        rotateYuv(srcArr, c.width, c.height, rotation, mirror, semiPlanar, dstArr)
+                        dstArr
+                    }
+                    val dstImage = codec.getInputImage(idx)
+                    if (dstImage != null) {
+                        writeRotatedDenseToInputImage(dstImage, out, width, height)
+                    } else {
+                        val buf = codec.getInputBuffer(idx)
+                        if (buf == null) { codec.queueInputBuffer(idx, 0, 0, ptsUs, 0); return }
+                        buf.clear(); buf.put(out, 0, dstSize)
+                    }
+                    codec.queueInputBuffer(idx, 0, dstSize, ptsUs, 0)
+                    return
+                }
 
                 if (rotation % 360 == 0) {
                     // Always use getInputImage for proper stride handling; when mirror is needed
@@ -462,42 +492,44 @@ class H264HardwareEncoder(
      * YUV_420_888 (any plane stride) -> Y plane, then NV12 interleaved UV or I420 planar U,V per [semiPlanar].
      * Reads each source row in ONE bulk ByteBuffer.get into a reused array, then strides in the array —
      * per-pixel ByteBuffer.get() is the throughput killer (bounds-checked native read per byte).
+     * [x0],[y0] (even) start a [w]x[h] crop of the image.
      */
-    private fun toYuv420(image: ImageProxy, out: ByteArray, w: Int = width, h: Int = height) {
+    private fun toYuv420(image: ImageProxy, out: ByteArray, w: Int = width, h: Int = height, x0: Int = 0, y0: Int = 0) {
         val yP = image.planes[0]; val uP = image.planes[1]; val vP = image.planes[2]
         val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
         val yRow = yP.rowStride; val yPix = yP.pixelStride
         var o = 0
-        if (yPix == 1 && yRow == w) {
+        if (yPix == 1 && yRow == w && x0 == 0 && y0 == 0) {
             yB.position(0); yB.get(out, 0, w * h); o = w * h       // contiguous: one copy
         } else {
             var rb = yRowBuf; if (rb == null || rb.size < yRow) { rb = ByteArray(yRow); yRowBuf = rb }
             for (r in 0 until h) {
-                yB.position(r * yRow); yB.get(rb, 0, minOf(yRow, yB.remaining()))
-                if (yPix == 1) System.arraycopy(rb, 0, out, o, w)
-                else for (c in 0 until w) out[o + c] = rb[c * yPix]
+                yB.position((y0 + r) * yRow); yB.get(rb, 0, minOf(yRow, yB.remaining()))
+                if (yPix == 1) System.arraycopy(rb, x0, out, o, w)
+                else for (c in 0 until w) out[o + c] = rb[(x0 + c) * yPix]
                 o += w
             }
         }
         val uRow = uP.rowStride; val uPix = uP.pixelStride
         val vRow = vP.rowStride; val vPix = vP.pixelStride
         val cw = w / 2; val ch = h / 2
+        val cx = x0 / 2; val cy = y0 / 2
         var ub = uRowBuf; if (ub == null || ub.size < uRow) { ub = ByteArray(uRow); uRowBuf = ub }
         var vb = vRowBuf; if (vb == null || vb.size < vRow) { vb = ByteArray(vRow); vRowBuf = vb }
         if (semiPlanar) {                                  // NV12: U,V interleaved
             o = w * h
             for (r in 0 until ch) {
-                uB.position(r * uRow); uB.get(ub, 0, minOf(uRow, uB.remaining()))
-                vB.position(r * vRow); vB.get(vb, 0, minOf(vRow, vB.remaining()))
-                for (c in 0 until cw) { out[o++] = ub[c * uPix]; out[o++] = vb[c * vPix] }
+                uB.position((cy + r) * uRow); uB.get(ub, 0, minOf(uRow, uB.remaining()))
+                vB.position((cy + r) * vRow); vB.get(vb, 0, minOf(vRow, vB.remaining()))
+                for (c in 0 until cw) { out[o++] = ub[(cx + c) * uPix]; out[o++] = vb[(cx + c) * vPix] }
             }
         } else {                                           // I420: full U plane, then full V plane
             var uo = w * h; var vo = w * h + cw * ch
             for (r in 0 until ch) {
-                uB.position(r * uRow); uB.get(ub, 0, minOf(uRow, uB.remaining()))
-                vB.position(r * vRow); vB.get(vb, 0, minOf(vRow, vB.remaining()))
-                for (c in 0 until cw) out[uo++] = ub[c * uPix]
-                for (c in 0 until cw) out[vo++] = vb[c * vPix]
+                uB.position((cy + r) * uRow); uB.get(ub, 0, minOf(uRow, uB.remaining()))
+                vB.position((cy + r) * vRow); vB.get(vb, 0, minOf(vRow, vB.remaining()))
+                for (c in 0 until cw) out[uo++] = ub[(cx + c) * uPix]
+                for (c in 0 until cw) out[vo++] = vb[(cx + c) * vPix]
             }
         }
     }

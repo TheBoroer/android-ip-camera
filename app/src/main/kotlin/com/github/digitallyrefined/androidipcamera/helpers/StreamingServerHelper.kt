@@ -1345,7 +1345,8 @@ class StreamingServerHelper(
                 "stream_scale_$cameraId", "stream_scale_$physical",
                 "camera_contrast_$cameraId", "camera_contrast_$physical",
                 "mirror_$cameraId", "mirror_$physical",
-                "snapshot_res_$cameraId", "snapshot_res_$physical"
+                "snapshot_res_$cameraId", "snapshot_res_$physical",
+                "${FrameCrop.PREF_PREFIX}$cameraId", "${FrameCrop.PREF_PREFIX}$physical"
             )
             keys.forEach { k -> if (prefs.contains(k)) editor.remove(k) }
             editor.apply()
@@ -1369,7 +1370,8 @@ class StreamingServerHelper(
                     "contrast" to "0",
                     "mirror" to "false",
                     "fps" to "30",
-                    "rotate" to "0"
+                    "rotate" to "0",
+                    "frame_shape" to FrameCrop.FULL
                 )
 
                 // Dispatch each control through the central handler so prefs are re-written
@@ -1730,6 +1732,10 @@ class StreamingServerHelper(
 
             // Mirror
             map["mirror"] = storedPrefString("false", "mirror_") ?: "false"
+
+            // Frame shape (crop around the centre of the zoomed view)
+            map["frameShape"] = storedPrefString(FrameCrop.FULL, FrameCrop.PREF_PREFIX)
+                ?.takeIf { it in FrameCrop.SHAPES } ?: FrameCrop.FULL
 
             // Snapshot resolution optional (per-camera)
             storedPrefString(null, "snapshot_res_")?.let { map["snapshotRes"] = it }
