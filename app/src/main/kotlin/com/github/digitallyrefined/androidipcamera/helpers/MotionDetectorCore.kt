@@ -12,7 +12,7 @@ import kotlin.math.abs
  * Lighting changes re-seed the background instead of counting as motion: a jump in overall
  * brightness of more than [LIGHTING_JUMP] (e.g. an off-frame TV cutting between scenes, a lamp)
  * or a change covering most of the frame. Detection then pauses for [LIGHTING_HOLD_FRAMES].
- * For [warmupMs] after the first frame (and after every [reset]) the background just follows the
+ * For [warmupMs] after the first frame (and after every [reset] or [restart]) the background just follows the
  * scene, because a freshly opened camera spends a few seconds settling exposure, white balance
  * and focus, and that settling looks like motion.
  */
@@ -52,6 +52,23 @@ class MotionDetectorCore(
         seeded = false; positives = 0
         if (active) { active = false; onMotion(false) }
     }
+
+    /**
+     * The camera restarted (new session, so the scene is re-learned and warm-up starts again), but
+     * whatever was moving is probably still there. An active event is kept and its hold starts when
+     * the warm-up ends, so it lasts [warmupMs] + [holdMs] past the restart unless motion is seen
+     * again by then.
+     */
+    fun restart(nowMs: Long) {
+        seeded = false; positives = 0; cooldown = 0
+        if (active) lastPositiveMs = maxOf(lastPositiveMs, nowMs + warmupMs)
+    }
+
+    /**
+     * Ends an active event whose hold has run out. Frames normally do this; this covers a camera
+     * that stopped delivering them (closed, or refused by Android) in the middle of an event.
+     */
+    fun expireIfIdle(nowMs: Long) = endIfIdle(nowMs)
 
     /**
      * Evaluate one frame. [luma] is read as unsigned bytes at index `y * rowStride + x * pixelStride`.

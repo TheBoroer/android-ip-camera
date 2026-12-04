@@ -33,11 +33,16 @@ class MotionMonitor(
          * settling fired false motion 2-5 s after each restart (screen off/on restarts the camera).
          */
         private const val CAMERA_WARMUP_MS = 6_000L
+        /** A motion event ends this long after the last frame that showed motion. */
+        const val HOLD_MS = 8_000L
+        /** How long an active event outlives a camera restart when no new motion is seen. */
+        const val RESTART_HOLD_MS = CAMERA_WARMUP_MS + HOLD_MS
     }
 
     private val prefs get() = PreferenceManager.getDefaultSharedPreferences(context)
     val detector = MotionDetectorCore(
         sensitivity = { prefs.getString(PREF_SENSITIVITY, "5")?.toIntOrNull() ?: DEFAULT_SENSITIVITY },
+        holdMs = HOLD_MS,
         warmupMs = CAMERA_WARMUP_MS,
         onMotion = onMotion,
     )
@@ -95,6 +100,24 @@ class MotionMonitor(
     fun reset() {
         lastSampleMs = 0L
         detector.reset()
+    }
+
+    /**
+     * The camera is being restarted. Unlike [reset] this keeps an active event going, so a restart
+     * caused by the event itself (the screen waking on motion re-binds the camera on some phones)
+     * doesn't end it after a second. Call [expireIfIdle] after [RESTART_HOLD_MS] in case frames never
+     * resume.
+     */
+    @Synchronized
+    fun onCameraRestart() {
+        lastSampleMs = 0L
+        detector.restart(System.currentTimeMillis())
+    }
+
+    /** Ends an active event that saw no motion for [HOLD_MS] (a camera that stopped sending frames). */
+    @Synchronized
+    fun expireIfIdle() {
+        detector.expireIfIdle(System.currentTimeMillis())
     }
 
     /** Apply a live setting change: turning motion off also ends any active event. */

@@ -116,6 +116,8 @@ class StreamingService : LifecycleService() {
     private val recordingLock = Any()
     /** Pending auto-stop for a motion-triggered recording (cancelled when motion resumes). */
     @Volatile private var motionStopJob: kotlinx.coroutines.Job? = null
+    /** Ends a motion event kept across a camera restart if the camera never delivers frames again. */
+    @Volatile private var motionExpireJob: kotlinx.coroutines.Job? = null
     /** Smaller encoder feeding the RTSP sub stream (/live/sub) while it has viewers. */
     @Volatile private var subEncoder: H264HardwareEncoder? = null
 
@@ -1344,6 +1346,12 @@ class StreamingService : LifecycleService() {
             runningNeedsFrames = needsFrames   // after any Camera1 fallback, whose stopCamera() clears it
             encoders.forEach { it.start() }
             updateSubStream()
+            // A motion event that outlived the restart lost its clip in stopCamera(); start a new
+            // one. Skipped while startRecording() is the one restarting the camera for its encoder.
+            if (!recordingNeeded && motionMonitor?.detector?.active == true &&
+                localRecorder?.isRecording != true) {
+                lifecycleScope.launch(Dispatchers.IO) { startMotionRecordingIfNeeded() }
+            }
             // Still no viewers? The camera is open purely to keep the torch lit.
             if (resumeTorchHold && !hasActiveClients() && currentSurfaceProvider == null) {
                 cameraHeldForTorch = true
@@ -1558,7 +1566,19 @@ class StreamingService : LifecycleService() {
         cameraXGlPipe?.stop(); cameraXGlPipe = null
         glPipe?.stop(); glPipe = null
         encoders.forEach { it.stop() }
-        motionMonitor?.reset()
+        // A restart keeps an active motion event going: waking the screen on motion re-binds the
+        // camera on some phones, and ending the event there turned the screen straight back off.
+        // It still ends if the camera comes back and sees no motion, or never comes back at all.
+        motionMonitor?.let { monitor ->
+            monitor.onCameraRestart()
+            if (monitor.detector.active) {
+                motionExpireJob?.cancel()
+                motionExpireJob = lifecycleScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(MotionMonitor.RESTART_HOLD_MS + 1_000L)
+                    motionMonitor?.expireIfIdle()
+                }
+            }
+        }
         captureRunning = false
         runningNeedsFrames = false
         runningWithEncoderSurface = false

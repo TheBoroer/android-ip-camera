@@ -117,6 +117,60 @@ class MotionDetectorCoreTest {
         assertTrue(events.isEmpty())
     }
 
+    /** Seeds a still scene at [startMs], waits out a 4 s warm-up, then moves a blob until motion starts. */
+    private fun triggerAfterWarmup(d: MotionDetectorCore, startMs: Long) {
+        d.processGrid(flat(100.0), startMs)
+        d.processGrid(flat(100.0), startMs + 4_000)
+        for (i in 1..3) d.processGrid(withBlob(100.0, i * 4, 8, 6, 200.0), startMs + 4_000 + i * 200L)
+    }
+
+    @Test fun restartKeepsActiveEventThroughWarmup() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(holdMs = 1_000, warmupMs = 4_000, onMotion = { events += it })
+        triggerAfterWarmup(d, 0)
+        assertEquals(listOf(true), events)
+        d.restart(5_000)   // camera restarted mid-event (e.g. the screen woke on motion)
+        // New session: seeded at 5.2 s, warming up until 9.2 s. The hold starts at 9 s.
+        for (t in 5_200L..9_800L step 200) d.processGrid(flat(100.0), t)
+        assertEquals(listOf(true), events)
+        d.processGrid(flat(100.0), 10_000)
+        assertEquals(listOf(true, false), events)
+    }
+
+    @Test fun motionAfterRestartContinuesTheSameEvent() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(holdMs = 1_000, warmupMs = 4_000, onMotion = { events += it })
+        triggerAfterWarmup(d, 0)
+        d.restart(5_000)
+        for (t in 5_200L..9_200L step 200) d.processGrid(flat(100.0), t)
+        // Still moving once the warm-up is over: one long event, not a second start.
+        for (k in 1..15) d.processGrid(withBlob(100.0, (k % 8) * 4, 8, 6, 200.0), 9_200 + k * 200L)
+        assertEquals(listOf(true), events)
+        for (t in 12_400L..14_000L step 200) d.processGrid(flat(100.0), t)
+        assertEquals(listOf(true, false), events)
+    }
+
+    @Test fun expireIfIdleEndsEventWhenFramesNeverResume() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(holdMs = 1_000, warmupMs = 4_000, onMotion = { events += it })
+        triggerAfterWarmup(d, 0)
+        d.restart(5_000)
+        d.expireIfIdle(9_500)
+        assertEquals(listOf(true), events)
+        d.expireIfIdle(10_000)
+        assertEquals(listOf(true, false), events)
+    }
+
+    @Test fun restartWithoutAnEventStaysQuiet() {
+        val events = mutableListOf<Boolean>()
+        val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
+        settle(d, 0)
+        d.restart(10_000)
+        settle(d, 60_000)
+        d.expireIfIdle(120_000)
+        assertTrue(events.isEmpty())
+    }
+
     @Test fun clockGoingBackwardsDoesNotStallDetection() {
         val events = mutableListOf<Boolean>()
         val d = MotionDetectorCore(warmupMs = 4_000, onMotion = { events += it })
