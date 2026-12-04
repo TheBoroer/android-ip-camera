@@ -11,6 +11,10 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.preference.PreferenceManager
 import java.io.File
 import java.io.InputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 /**
  * Read/delete access to the recordings folder that [LocalRecorder] writes to.
@@ -121,6 +125,80 @@ object RecordingsHelper {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> deleteMediaStore(context, normalized)
             else -> deleteLegacy(normalized)
         }
+    }
+
+    // ---------------- Retention (auto-purge) ----------------
+
+    /** SharedPreferences key: delete recordings older than this many days. 0 keeps them forever. */
+    const val PREF_RETENTION_DAYS = "recording_retention_days"
+    const val DEFAULT_RETENTION_DAYS = 0
+    const val MAX_RETENTION_DAYS = 3650
+
+    fun retentionDays(context: Context): Int =
+        parseRetentionDays(
+            PreferenceManager.getDefaultSharedPreferences(context)
+                .getString(PREF_RETENTION_DAYS, null)
+        ) ?: DEFAULT_RETENTION_DAYS
+
+    /** Accepts "0".."3650"; null for anything else so callers can ignore bad input. */
+    fun parseRetentionDays(raw: String?): Int? =
+        raw?.trim()?.toIntOrNull()?.takeIf { it in 0..MAX_RETENTION_DAYS }
+
+    /**
+     * `yyyyMMdd` of the oldest day folder that is kept. Day folders sorting before it are
+     * purged, so a clip is kept for at least [days] full days and goes within a day after.
+     */
+    fun retentionCutoff(now: Date, days: Int): String {
+        val cal = Calendar.getInstance()
+        cal.time = now
+        cal.add(Calendar.DAY_OF_YEAR, -days)
+        return SimpleDateFormat("yyyyMMdd", Locale.US).format(cal.time)
+    }
+
+    private fun isDigits(name: String, length: Int) =
+        name.length == length && name.all { it in '0'..'9' }
+
+    /**
+     * Deletes the `YYYY/MM/DD` folders older than the retention setting, then any month and
+     * year folders left empty. Only folders named like dates are touched, so other files the
+     * user keeps in a custom folder are safe. [keepFolder] (the recording in progress) is
+     * never deleted. Returns the number of day folders removed. Blocking: call off the main
+     * thread.
+     */
+    fun purgeExpired(context: Context, now: Date = Date(), keepFolder: String? = null): Int {
+        val days = retentionDays(context)
+        if (days <= 0) return 0
+        val cutoff = retentionCutoff(now, days)
+        var purged = 0
+        for (year in list(context)) {
+            if (!year.isDirectory || !isDigits(year.name, 4) || year.name > cutoff.take(4)) continue
+            for (month in list(context, year.name)) {
+                if (!month.isDirectory || !isDigits(month.name, 2)) continue
+                val monthKey = year.name + month.name
+                if (monthKey > cutoff.take(6)) continue
+                val monthPath = "${year.name}/${month.name}"
+                for (day in list(context, monthPath)) {
+                    if (!day.isDirectory || !isDigits(day.name, 2)) continue
+                    val dayPath = "$monthPath/${day.name}"
+                    if (monthKey + day.name >= cutoff || dayPath == keepFolder) continue
+                    when (delete(context, dayPath)) {
+                        DeleteResult.DELETED -> purged++
+                        DeleteResult.FAILED -> Log.w(TAG, "Retention: could not delete $dayPath")
+                        DeleteResult.NOT_FOUND -> {}
+                    }
+                }
+                // Whole month is past the cutoff: drop the folder once it is empty. A current
+                // month is left alone so a recording starting right now never loses its folder.
+                if (monthKey < cutoff.take(6) && list(context, monthPath).isEmpty()) {
+                    delete(context, monthPath)
+                }
+            }
+            if (year.name < cutoff.take(4) && list(context, year.name).isEmpty()) {
+                delete(context, year.name)
+            }
+        }
+        if (purged > 0) Log.i(TAG, "Retention: removed $purged day folder(s) older than $days days")
+        return purged
     }
 
     /**

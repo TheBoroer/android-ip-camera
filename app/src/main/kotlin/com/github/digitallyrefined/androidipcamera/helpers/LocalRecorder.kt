@@ -55,6 +55,9 @@ class LocalRecorder(
         private set
     @Volatile var recordingStartTimeMs: Long = 0L
         private set
+    /** YYYY/MM/DD folder of the recording in progress, so the retention purge can skip it. */
+    @Volatile var folder: String? = null
+        private set
 
     // --- Muxer state (guarded by muxerLock) ---
     private val muxerLock = Any()
@@ -88,6 +91,7 @@ class LocalRecorder(
             val now = Date()
             val folder = generateFolder(now)
             val filename = generateFilename(now)
+            this.folder = folder
 
             try {
                 if (RecordingsHelper.customRoot(context) != null) {

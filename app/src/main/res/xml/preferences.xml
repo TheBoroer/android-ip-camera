@@ -76,6 +76,13 @@
             android:title="Reset to Default Location"
             android:summary="Save recordings back to Movies/AndroidIPCamera"
             android:persistent="false" />
+        <ListPreference
+            android:key="recording_retention_days"
+            android:title="Keep Recordings For"
+            android:entries="@array/recording_retention_entries"
+            android:entryValues="@array/recording_retention_values"
+            android:defaultValue="0"
+            app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
     <PreferenceCategory

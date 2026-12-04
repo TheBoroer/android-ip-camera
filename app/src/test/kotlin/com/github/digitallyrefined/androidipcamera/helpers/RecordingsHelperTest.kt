@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
+import java.util.Date
 
 class RecordingsHelperTest {
     @Test
@@ -49,5 +51,36 @@ class RecordingsHelperTest {
         assertNull(RecordingsHelper.normalizeRelativePath("2026/../../secret.mp4"))
         assertNull(RecordingsHelper.normalizeRelativePath("2026\\11\\09\\clip.mp4"))
         assertNull(RecordingsHelper.normalizeRelativePath("2026/11/09/bad\u0000name.mp4"))
+    }
+
+    @Test
+    fun `parses retention days`() {
+        assertEquals(0, RecordingsHelper.parseRetentionDays("0"))
+        assertEquals(30, RecordingsHelper.parseRetentionDays(" 30 "))
+        assertEquals(3650, RecordingsHelper.parseRetentionDays("3650"))
+        assertNull(RecordingsHelper.parseRetentionDays(null))
+        assertNull(RecordingsHelper.parseRetentionDays(""))
+        assertNull(RecordingsHelper.parseRetentionDays("-1"))
+        assertNull(RecordingsHelper.parseRetentionDays("3651"))
+        assertNull(RecordingsHelper.parseRetentionDays("7 days"))
+    }
+
+    private fun localDate(year: Int, month: Int, day: Int, hour: Int = 12): Date =
+        Calendar.getInstance().apply {
+            clear()
+            set(year, month - 1, day, hour, 0)
+        }.time
+
+    @Test
+    fun `retention cutoff keeps the last N days`() {
+        // 30 days before Nov 17: the Oct 18 folder is kept, Oct 17 and older go.
+        assertEquals("20261018", RecordingsHelper.retentionCutoff(localDate(2026, 11, 17), 30))
+        assertEquals("20261116", RecordingsHelper.retentionCutoff(localDate(2026, 11, 17, 0), 1))
+    }
+
+    @Test
+    fun `retention cutoff crosses month and year boundaries`() {
+        assertEquals("20261225", RecordingsHelper.retentionCutoff(localDate(2027, 1, 1), 7))
+        assertEquals("20280229", RecordingsHelper.retentionCutoff(localDate(2028, 3, 1), 1))
     }
 }

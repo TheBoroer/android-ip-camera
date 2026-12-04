@@ -1522,6 +1522,7 @@ class StreamingServerHelper(
         val motionRecordClips: Boolean,
         val motionSensitivity: String,
         val motionRecordStopDelay: String,
+        val recordingRetentionDays: String,
         val onvifEnabled: Boolean,
         val rtspEnabled: Boolean,
         val rtspAudio: Boolean,
@@ -1608,6 +1609,7 @@ class StreamingServerHelper(
                 put("motionRecordClips", settings.motionRecordClips)
                 put("motionSensitivity", settings.motionSensitivity)
                 put("motionRecordStopDelay", settings.motionRecordStopDelay)
+                put("recordingRetentionDays", settings.recordingRetentionDays)
                 // Whether RTSP/ONVIF is enabled. Motion detection is always available in the web UI.
                 put("onvifEnabled", settings.onvifEnabled)
                 put("rtspEnabled", settings.rtspEnabled)
@@ -1770,6 +1772,7 @@ class StreamingServerHelper(
                 ?: MotionMonitor.DEFAULT_SENSITIVITY.toString(),
             motionRecordStopDelay = prefs.getString(MotionMonitor.PREF_STOP_DELAY, MotionMonitor.DEFAULT_STOP_DELAY.toString())
                 ?: MotionMonitor.DEFAULT_STOP_DELAY.toString(),
+            recordingRetentionDays = RecordingsHelper.retentionDays(context).toString(),
             onvifEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
             rtspEnabled = prefs.getBoolean(RtspServer.PREF_ENABLED, false),
             rtspAudio = prefs.getBoolean(RtspServer.PREF_AUDIO, true),

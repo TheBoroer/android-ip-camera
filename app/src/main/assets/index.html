@@ -539,6 +539,20 @@
                 <span class="group-title" style="margin:0;">Recordings</span>
                 <button class="btn" style="padding:4px 10px; font-size:12px;" onclick="refreshRecordings()">↻ Refresh</button>
               </div>
+              <label for="recordingRetention">Keep recordings for</label>
+              <select id="recordingRetention" data-control="recording_retention_days" onchange="setTimeout(refreshRecordings, 2000)">
+                <option value="0">Forever</option>
+                <option value="1">1 day</option>
+                <option value="3">3 days</option>
+                <option value="7">7 days</option>
+                <option value="14">14 days</option>
+                <option value="30">30 days</option>
+                <option value="60">60 days</option>
+                <option value="90">90 days</option>
+              </select>
+              <div class="hint" style="margin:4px 0 12px; font-size:12px; color:#ccc">
+                Older clips (manual and motion) are deleted from the phone automatically. Checked every hour while the camera runs.
+              </div>
               <iframe id="recordingsFrame" class="recordings-frame" title="Recordings" src="/files"></iframe>
             </div>
           </div>
@@ -2040,6 +2054,14 @@
         const serverVal = settings[key];
         // If server provided a value, set it in the control (but don't send back).
         if (serverVal !== undefined && serverVal !== null) {
+          // A retention set through the API may not be one of the presets: show it anyway.
+          if (param === 'recording_retention_days' &&
+              ![...el.options].some(o => o.value === String(serverVal))) {
+            const opt = document.createElement('option');
+            opt.value = String(serverVal);
+            opt.textContent = `${serverVal} days`;
+            el.appendChild(opt);
+          }
           try { el.value = serverVal; } catch (_) { }
         } else {
           // Ensure selects default to their first option if not set
