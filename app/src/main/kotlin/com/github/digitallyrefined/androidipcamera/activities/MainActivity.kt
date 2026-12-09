@@ -489,18 +489,24 @@ class MainActivity : AppCompatActivity() {
      * camera, and the service only binds it when there's no pipe. The user's black-screen mode is
      * left alone, and the provider is only attached while the activity is in the foreground
      * (onPause detaches it; pipeView detaches itself when its surface is destroyed).
+     *
+     * A lens without the pipe whose camera is busy (viewers, motion detection, a recording) won't
+     * be restarted just to add CameraX's preview (see StreamingService.screenPreviewPaused), so
+     * the screen shows a message until the camera restarts for another reason.
      */
     private fun updatePreview() {
         if (userHiddenPreview) return
         val suppressed = streamingService?.screenPreviewSuppressed() == true
-        noClientMessage.visibility = View.GONE
-        viewBinding.root.setBackgroundColor(
-            if (suppressed) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT)
-        viewBinding.viewFinder.visibility = if (suppressed) View.INVISIBLE else View.VISIBLE
-        viewBinding.pipeView.visibility = if (suppressed) View.VISIBLE else View.GONE
         if (isBound && inForeground) {
             streamingService?.setPreviewSurface(viewBinding.viewFinder.surfaceProvider)
         }
+        val paused = !suppressed && streamingService?.screenPreviewPaused() == true
+        noClientMessage.text = getString(R.string.preview_paused_camera_in_use)
+        noClientMessage.visibility = if (paused) View.VISIBLE else View.GONE
+        viewBinding.root.setBackgroundColor(
+            if (suppressed || paused) android.graphics.Color.BLACK else android.graphics.Color.TRANSPARENT)
+        viewBinding.viewFinder.visibility = if (suppressed || paused) View.INVISIBLE else View.VISIBLE
+        viewBinding.pipeView.visibility = if (suppressed) View.VISIBLE else View.GONE
         syncScreenOutput()
     }
 

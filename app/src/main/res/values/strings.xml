@@ -29,4 +29,5 @@
         <item>90</item>
     </string-array>
     <string name="streaming_active">🔴 Streaming active</string>
+    <string name="preview_paused_camera_in_use">Preview paused so the stream keeps running. This lens can\'t show the preview while viewers, motion detection or a recording use the camera.</string>
 </resources>

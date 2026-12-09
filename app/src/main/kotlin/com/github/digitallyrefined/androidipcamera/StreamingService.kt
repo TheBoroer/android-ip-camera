@@ -99,8 +99,8 @@ class StreamingService : LifecycleService() {
      * restart the camera every time a viewer joins.
      */
     @Volatile private var encoderSurfaceFailedKey: String? = null
-    /** Last [screenPreviewSuppressed] value MainActivity was told about. */
-    @Volatile private var notifiedScreenSuppressed: Boolean? = null
+    /** Last [screenPreviewSuppressed] and [screenPreviewPaused] values MainActivity was told about. */
+    @Volatile private var notifiedScreenMode: Pair<Boolean, Boolean>? = null
     /**
      * True while the camera is open *only* to keep the torch lit. The camera is otherwise opened on
      * demand, so without this the torch would die the moment the last viewer left — and a blanket
@@ -562,7 +562,7 @@ class StreamingService : LifecycleService() {
             // MainActivity calls this on every viewer change; leave a camera alone that already
             // shows what the screen wants, or the viewers freeze for nothing.
             if (runningConfigServesDemand()) return
-            debouncedStartCamera()
+            debouncedStartCamera(ifNeeded = true)
         } else {
             launchMain {
                 stopCamera()
@@ -983,7 +983,7 @@ class StreamingService : LifecycleService() {
                 Log.i(TAG, "Viewer joined the running stream (no camera restart)")
                 joinRunningStream()
             } else if (captureRunning) {
-                debouncedStartCamera()
+                debouncedStartCamera(ifNeeded = true)
             } else {
                 startCameraIfNeeded()
             }
@@ -1012,9 +1012,9 @@ class StreamingService : LifecycleService() {
      */
     private fun notifyScreenModeIfChanged() {
         launchMain {
-            val now = screenPreviewSuppressed()
-            if (now == notifiedScreenSuppressed) return@launchMain
-            notifiedScreenSuppressed = now
+            val now = screenPreviewSuppressed() to screenPreviewPaused()
+            if (now == notifiedScreenMode) return@launchMain
+            notifiedScreenMode = now
             onScreenModeChanged?.invoke()
         }
     }
@@ -1028,16 +1028,33 @@ class StreamingService : LifecycleService() {
      */
     private fun runningConfigServesDemand(): Boolean {
         if (!captureRunning || backend == null) return false
-        val needsFrames = snapshotInProgress || recordingNeeded || encoders.any { it.hasClients() } ||
-            localRecorder?.isRecording == true || motionEnabled()
+        val needsFrames = cameraInUse()
         if (needsFrames && !runningNeedsFrames) return false
         if (wantsEncoderSurface() && !runningWithEncoderSurface) return false
         // With the pipe running (CameraX encoder surface, or Camera1) the screen is drawn from the
         // pipe whenever MainActivity attaches it, so the screen coming and going changes nothing.
-        // Without it, CameraX binds the phone preview itself and must be bound to this provider.
-        if (!runningWithEncoderSurface && runningPreviewProvider !== currentSurfaceProvider) return false
+        // Without it, CameraX's own preview is a separate camera output, and the screen may only
+        // add or drop it while nothing else uses the camera. Restarting a camera that viewers,
+        // motion detection or a recording are using just for the screen freezes all of them
+        // (see AGENTS.md); the screen shows [screenPreviewPaused] instead.
+        if (!runningWithEncoderSurface && runningPreviewProvider !== currentSurfaceProvider && !needsFrames) return false
         return true
     }
+
+    /**
+     * True when the screen wants the camera but can't have it without a restart: a lens with no
+     * GL pipe whose running session has no screen preview, while viewers, motion detection or a
+     * recording use the camera (see [runningConfigServesDemand]). MainActivity shows a message
+     * instead of the picture. Clears itself once the camera restarts or stops for another reason.
+     */
+    fun screenPreviewPaused(): Boolean =
+        captureRunning && !runningWithEncoderSurface && currentSurfaceProvider != null &&
+            runningPreviewProvider !== currentSurfaceProvider && cameraInUse()
+
+    /** Whether anything besides the phone screen needs frames from the camera right now. */
+    private fun cameraInUse(): Boolean =
+        snapshotInProgress || recordingNeeded || encoders.any { it.hasClients() } ||
+            localRecorder?.isRecording == true || motionEnabled()
 
     /**
      * Whether the main H.264 encoder's output has a consumer right now: a main-stream viewer or
@@ -1115,7 +1132,7 @@ class StreamingService : LifecycleService() {
                         startCamera(force = true)
                     }
                 } else if (!runningConfigServesDemand()) {
-                    debouncedStartCamera()
+                    debouncedStartCamera(ifNeeded = true)
                 }
             } else if (captureRunning) {
                 // Viewers or motion detection remain, and the running camera is a superset of
@@ -1297,10 +1314,23 @@ class StreamingService : LifecycleService() {
     private fun readFrameAspect(): Double? =
         FrameCrop.readAspect(PreferenceManager.getDefaultSharedPreferences(this), camId())
 
+    /**
+     * Whether this lens binds the H.264 encoder surface, which is what runs the GL pipe: the one
+     * camera output that the encoder and the phone screen both draw from. Without the pipe the
+     * screen needs its own camera output, so every screen on/off (wake on motion, opening the app)
+     * would restart a camera that viewers and motion detection are using (see AGENTS.md).
+     *
+     * LIMITED qualifies (the Galaxy A50's lenses are all LIMITED): the encoder surface takes the
+     * place of CameraX's own preview, so the session is encoder + analysis + still capture, the
+     * same three streams the HAL already runs as preview + analysis + still capture whenever the
+     * screen is on. A lens that still can't bind it is caught by [encoderSurfaceFailedKey] and
+     * falls back to analysis frames.
+     */
     private fun supportsSurfaceEncoder(): Boolean {
         if (frontFacing) return false
         val level = cameraHardwareLevel(selectedCameraId) ?: return false
-        return level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+        return level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED ||
+               level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
                level == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3
     }
 
@@ -1348,8 +1378,11 @@ class StreamingService : LifecycleService() {
      * Debounced camera restart. Coalesces rapid [startCamera] calls (e.g. when a settings
      * change fires both a resolution and a camera-restart broadcast) into a single restart
      * after [delayMs]. Immediate restarts (force=true) bypass the debounce.
+     * [ifNeeded]: for demand changes (screen, viewers), not setting changes. The camera may still
+     * be starting when they ask, so check again once the lock is ours and skip the restart if the
+     * session that just came up already serves them.
      */
-    private fun debouncedStartCamera(force: Boolean = false, delayMs: Long = 300) {
+    private fun debouncedStartCamera(force: Boolean = false, delayMs: Long = 300, ifNeeded: Boolean = false) {
         if (force) {
             pendingStartJob?.cancel()
             pendingStartJob = null
@@ -1359,7 +1392,7 @@ class StreamingService : LifecycleService() {
         pendingStartJob?.cancel()
         pendingStartJob = lifecycleScope.launch(Dispatchers.Main) {
             kotlinx.coroutines.delay(delayMs)
-            startCamera()
+            startCamera(ifNeeded = ifNeeded)
         }
     }
 
