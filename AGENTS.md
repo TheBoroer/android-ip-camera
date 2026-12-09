@@ -55,6 +55,12 @@ tap the running stream instead, or ask first.
   surface and draws it both into the encoder and onto the phone screen (`setScreenOutput`).
   So the screen never needs its own camera output, and showing or hiding it changes nothing in
   the camera session.
+- **Keep the stream off the main thread.** Nothing that moves frames may depend on the main
+  looper. Waking the screen (wake on motion) keeps the main thread busy for 100 to 250 ms while
+  MainActivity resumes, and anything waiting on it freezes every viewer and the motion clip for
+  that long. A SurfaceTexture or other callback created on a thread without a Looper is
+  delivered on the main thread unless you pass a Handler; the GL pipe's frame-available callback
+  did exactly that, so the stream stalled at every wake on the A50.
 - **Camera1 backend** (`helpers/Camera1Capture.kt`), used when Camera2 is known broken for a lens
   or chosen in settings, always runs the pipe.
 - Demand-driven restarts (screen or viewer changes) go through `debouncedStartCamera(ifNeeded =
